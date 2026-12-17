@@ -3,3 +3,8 @@
 Package: *
 Pin: release n=trixie-backports
 Pin-Priority: 100
+
+# OpenSSH 10.6+ is needed for post-quantum host keys. Priority 500 makes it follow updates in backports.
+Package: ssh openssh-*
+Pin: release n=trixie-backports
+Pin-Priority: 500
