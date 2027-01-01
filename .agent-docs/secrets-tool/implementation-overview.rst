@@ -64,7 +64,8 @@ CLI Shape
   ``init`` checks the keys, the chain and the CA flags first. A root CA already in the crypto dir (like ``maurusnet-rootca.crt``)
   is used in place, and ``config.sls`` lists it in ``install_generated_ca_certs`` only if ``shared/ssl.sls`` doesn't
   install it already.
-- ``--key-type`` of ``init`` defaults to ``secp384r1``, because NIST deprecated P-256 in December 2026. OpenSMTPD 7.6
+- ``--key-type`` of ``init`` defaults to ``secp384r1``, because NIST deprecated P-256 in December 2026. ACME
+  certificates always use it. OpenSMTPD 7.6
   doesn't start with ed25519 or ML-DSA keys.
 - Validity: generated root and intermediate CAs 3650 days (``--root-days``, ``--intermediate-days``), service and dev
   wildcard certificates 825 days (``--leaf-days``).

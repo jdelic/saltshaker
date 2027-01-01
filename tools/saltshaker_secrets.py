@@ -1271,6 +1271,10 @@ def run_certbot(work_dir: Path, domains: List[str], email: str) -> tuple[Path, P
             "dns",
             "--agree-tos",
             "--no-eff-email",
+            "--key-type",
+            "ecdsa",
+            "--elliptic-curve",
+            DEFAULT_KEY_TYPE,  # certbot's default is P-256
             "--email",
             email,
         ]
