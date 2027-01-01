@@ -23,6 +23,13 @@ if [ $# -ne 1 ]; then
     exit 1;
 fi
 
-echo "Running duplicity {{cleanup_mode}} {{cleanup_selector}} --force {{backup_target_url}}"
+BACKUP_TARGET_URL="{{backup_target_url}}"
+# backup.sh stores every folder in its own subfolder of the target, named after its symlink
+for LINK in /etc/duplicity.d/*/folderlinks/*; do
+    [ -h "$LINK" ] || continue
 
-/usr/bin/duplicity {{cleanup_mode}} {{cleanup_selector}} --force {{backup_target_url}}
+    THIS_TARGET="${BACKUP_TARGET_URL%%/}/$(basename "$LINK")"
+    echo "Running duplicity {{cleanup_mode}} {{cleanup_selector}} --force $THIS_TARGET"
+
+    /usr/bin/duplicity {{cleanup_mode}} {{cleanup_selector}} --force "$THIS_TARGET"
+done
