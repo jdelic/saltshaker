@@ -76,7 +76,7 @@ duplicity-cron-cleanup-script:
             backup_target_url: {{backup_target_url}}
             cron_enabled: {{pillar.get('duplicity-backup', {}).get('enable-cleanup-cron', False)}}
             cleanup_mode: {{pillar.get('duplicity-backup', {}).get('cleanup-mode', 'remove-older-than')}}
-            cleanup_selector: {{pillar.get('duplicity-backup', {}).get('cleanup-selector', '1y')}}
+            cleanup_selector: {{pillar.get('duplicity-backup', {}).get('cleanup-selector', '1Y')}}
             envvars: {{envvars|tojson}}
 
 
