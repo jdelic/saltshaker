@@ -34,8 +34,8 @@ duplicity-backup:
     cleanup-cron-schedule: 25 10 1 * *
     # example: remove backups older than a certain time. See duplicity man page for others (like remove-all-but-n-full)
     cleanup-mode: remove-older-than
-    # example: delete all backups older than a year
-    cleanup-selector: 1y
+    # example: delete all backups older than a year. Units are case-sensitive: "1Y" works, "1y" doesn't.
+    cleanup-selector: 1Y
 
     # MAILTO for cronjob output. Set to empty string to disable email output.
     cron-mailto: sysop@{{external_tld}}
