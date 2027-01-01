@@ -32,12 +32,15 @@ FAKE_CERTBOT = """#!{python}
 import argparse, pathlib, shutil, sys
 p = argparse.ArgumentParser(allow_abbrev=False)
 p.add_argument("command", choices=["certonly"])
-for option in ("--config-dir", "--work-dir", "--logs-dir", "--preferred-challenges", "--email"):
+for option in ("--config-dir", "--work-dir", "--logs-dir", "--preferred-challenges", "--email", "--key-type",
+               "--elliptic-curve"):
     p.add_argument(option)
 p.add_argument("-d", action="append")
 for option in ("--manual", "--agree-tos", "--no-eff-email"):
     p.add_argument(option, action="store_true")
 args = p.parse_args()
+if (args.key_type, args.elliptic_curve) != ("ecdsa", "secp384r1"):
+    sys.exit("wrong key type")
 print("Please deploy a DNS TXT record under the name: _acme-challenge." + args.d[0])
 print("Press Enter to Continue", flush=True)
 if not sys.stdin.readline():
