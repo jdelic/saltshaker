@@ -117,6 +117,10 @@ class ToolTest(unittest.TestCase):
         path.write_text(self.pillar(f"shared/secrets/{name}")["ssl"][LEAF_FILES[name]]["cert"].strip() + "\n")
         return path
 
+    def key_type(self, cert):
+        return re.search(r"Public Key Algorithm: (.*)\n\s*Public-Key: \((\d+) bit", sh("openssl", "x509", "-noout", "-text",
+                                                                                     input=cert)).groups()
+
     def make_ca(self, name, passphrase):
         cert, key = self.tmp / f"{name}.crt", self.tmp / f"{name}.key"
         sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-passout", f"pass:{passphrase}", "-keyout", key, "-out",
@@ -164,10 +168,6 @@ class InitTest(ToolTest):
         self.assertEqual({"root-ca.crt", "root-ca.key", "intermediate-ca.crt", "intermediate-ca.key",
                           ".saltshaker-secrets-workdir"}, {p.name for p in self.work.iterdir()})
         self.assertEqual(0o600, file_mode(self.work / "intermediate-ca.key"))
-
-    def key_type(self, cert):
-        return re.search(r"Public Key Algorithm: (.*)\n\s*Public-Key: \((\d+) bit", sh("openssl", "x509", "-noout", "-text",
-                                                                                     input=cert)).groups()
 
     def test_key_types(self):
         self.init()
@@ -330,6 +330,153 @@ class RenewCertsTest(ToolTest):
         self.write_pillar(cert=cert)
         self.assertIn("no unencrypted private key", self.tool("renew-certs", "--no-input"))
         self.assertEqual(cert.strip(), self.pillar("shared/secrets/db.sls")["db"]["cert"].strip())
+
+
+class ReplaceCaTest(ToolTest):
+    names = ("openssl", "x509", "-noout", "-subject", "-ext", "subjectAltName")
+
+    def root_ca(self):
+        name = Path(re.search(r'service_rootca_cert = "(.*)"', (self.root / "srv/pillar/config.sls").read_text()).group(1)).name
+        return self.root / "srv/salt/basics/crypto" / name
+
+    def installed_cas(self):
+        """The CA files that servers install, the way basics.crypto.ssl reads them."""
+        loader = jinja2.FileSystemLoader(self.root / "srv/pillar")
+        env = jinja2.Environment(loader=loader)
+        env.globals["salt"] = {"file.join": lambda *parts: "/".join(parts)}
+        ssl = yaml.safe_load(env.get_template("shared/ssl.sls").render())["ssl"]
+        return [Path(url).name for url in ssl["install-ca-certs"] + ssl["install-generated-ca-certs"]]
+
+    def assert_certs_work(self, root, names=LEAF_FILES):
+        for name in names:
+            with self.subTest(name):
+                ssl = self.pillar(f"shared/secrets/{name}")["ssl"][LEAF_FILES[name]]
+                combined = self.tmp / "combined.crt"
+                combined.write_text(ssl["combined"])
+                sh("openssl", "verify", "-CAfile", root, "-untrusted", combined, combined)
+                self.assertEqual(sh("openssl", "x509", "-noout", "-pubkey", input=ssl["cert"]),
+                                 sh("openssl", "pkey", "-pubout", input=ssl["key"].strip() + "\n"))
+
+    def test_intermediate_ca(self):
+        self.init("--key-type=prime256v1")
+        root = self.root_ca().read_bytes()
+        old = {name: self.leaf(name).read_text() for name in LEAF_FILES}
+        old_ca = (self.work / "intermediate-ca.crt").read_text()
+        output = self.tool("replace-intermediate-ca", "--no-input")
+        self.assertEqual(root, self.root_ca().read_bytes())
+        self.assert_certs_work(self.root_ca())
+        for name in LEAF_FILES:
+            self.assertEqual(sh(*self.names, input=old[name]), sh(*self.names, input=self.leaf(name).read_text()))
+            self.assertEqual(("id-ecPublicKey", "384"), self.key_type(self.leaf(name).read_text()))
+        for path in self.secrets.glob("*.sls"):
+            self.assertNotIn(old_ca.strip().split("\n")[-2], path.read_text())  # a part of the signature
+        self.assertIn("highstate", output)
+        self.assertNotIn("expires within", output)
+        backups = list(self.work.glob("replaced-*/*"))
+        self.assertEqual({"intermediate-ca.crt", "intermediate-ca.key"}, {p.name for p in backups})
+        self.assertIn(old_ca, [p.read_text() for p in backups])
+        self.tool("renew-certs", "--no-input")  # the new CA key is where renew-certs looks for it
+        self.tool("clean")
+        self.assertFalse(list(self.work.glob("replaced-*")))
+        self.tool("replace-intermediate-ca", "--no-input")
+
+    def test_root_ca(self):
+        self.init("--key-type=prime256v1")
+        root, config = self.root_ca(), (self.root / "srv/pillar/config.sls").read_bytes()
+        old = self.tmp / "old-root.crt"
+        old.write_bytes(root.read_bytes())
+        output = self.tool("replace-root-ca", "--no-input")
+        self.assertEqual(root, self.root_ca())
+        self.assertEqual(config, (self.root / "srv/pillar/config.sls").read_bytes())
+        self.assertEqual(("id-ecPublicKey", "384"), self.key_type(root.read_text()))
+        self.assertEqual(sh("openssl", "x509", "-noout", "-subject", "-in", old),
+                         sh("openssl", "x509", "-noout", "-subject", "-in", root))
+        self.assert_certs_work(root)
+        with self.assertRaises(subprocess.CalledProcessError):
+            sh("openssl", "verify", "-CAfile", old, "-untrusted", self.work / "intermediate-ca.crt", self.leaf("smtp.sls"))
+        for text in ("highstate", "Reboot", "Unseal Vault", str(root)):
+            self.assertIn(text, output)
+        self.tool("renew-certs", "--no-input")
+        self.tool("replace-intermediate-ca", "--no-input")
+        self.assert_certs_work(root)
+
+    def test_root_ca_that_was_not_generated(self):
+        cert, key = self.make_ca("company-root", "secret")
+        passphrase = {"SALTSHAKER_ROOT_CA_KEY_PASSPHRASE": "secret"}
+        self.init(f"--root-ca-cert={cert}", f"--root-ca-key={key}", **passphrase)
+        old = self.root_ca()
+        self.assertEqual("company-root.crt", old.name)
+        before = self.snapshot()
+        self.assertIn("--root-ca-key", self.tool("replace-intermediate-ca", "--no-input", expect=2))
+        self.assertEqual(before, self.snapshot())
+        self.tool("replace-intermediate-ca", "--no-input", f"--root-ca-key={key}", **passphrase)
+        self.assert_certs_work(old)
+        self.assertFalse((self.work / "root-ca.key").exists())
+
+        self.tool("replace-root-ca", "--no-input")
+        self.assertEqual("company-root-generated.crt", self.root_ca().name)
+        self.assertEqual(cert.read_bytes(), old.read_bytes())
+        self.assertEqual(["maurusnet-rootca.crt", "company-root-generated.crt"], self.installed_cas())
+        self.assert_certs_work(self.root_ca())
+        self.tool("replace-root-ca", "--no-input")  # now it's a generated one
+        self.assertEqual("company-root-generated.crt", self.root_ca().name)
+
+    def test_root_ca_that_is_always_installed(self):
+        # like production: config.sls pins maurusnet-rootca.crt, which shared/ssl.sls installs for APT
+        cert, key = self.make_ca("maurusnet-rootca", "secret")
+        crypto = self.root / "srv/salt/basics/crypto/maurusnet-rootca.crt"
+        shutil.copy(cert, crypto)
+        self.init(f"--root-ca-cert={crypto}", f"--root-ca-key={key}", SALTSHAKER_ROOT_CA_KEY_PASSPHRASE="secret")
+        self.assertEqual(["maurusnet-rootca.crt"], self.installed_cas())
+        output = self.tool("replace-root-ca", "--no-input")
+        self.assertEqual(cert.read_bytes(), crypto.read_bytes())
+        self.assertEqual("maurusnet-rootca-generated.crt", self.root_ca().name)
+        self.assertEqual(["maurusnet-rootca.crt", "maurusnet-rootca-generated.crt"], self.installed_cas())
+        self.assertIn("keep trusting maurusnet-rootca.crt", output)
+        # both are trusted and have the same name
+        both = self.tmp / "both.crt"
+        for order in ((crypto, self.root_ca()), (self.root_ca(), crypto)):
+            both.write_text("".join(p.read_text() for p in order))
+            self.assert_certs_work(both, ["smtp.sls"])
+
+    def test_changes_nothing_if_a_certificate_would_break(self):
+        self.init()
+        other = self.secrets / "other.sls"
+        other.write_text("x: |\n" + "".join(f"    {line}\n" for line in self.leaf("smtp.sls").read_text().split("\n")))
+        before = self.snapshot(), (self.work / "intermediate-ca.key").read_text()
+        for command in ("replace-intermediate-ca", "replace-root-ca"):
+            self.assertIn("other.sls", self.tool(command, "--no-input", expect=2))
+        # a second intermediate CA under the same root
+        csr, cert, ext = self.tmp / "b.csr", self.tmp / "b.crt", self.tmp / "b.ext"
+        ext.write_text("basicConstraints=critical,CA:true\n")
+        sh("openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", self.tmp / "b.key", "-out", csr, "-subj", "/CN=b")
+        sh("openssl", "x509", "-req", "-in", csr, "-CA", self.work / "root-ca.crt", "-CAkey", self.work / "root-ca.key",
+           "-CAcreateserial", "-days", "30", "-extfile", ext, "-out", cert)
+        other.write_text("x: |\n" + "".join(f"    {line}\n" for line in cert.read_text().strip().split("\n")))
+        self.assertIn("still needs the old CA", self.tool("replace-root-ca", "--no-input", expect=2))
+        other.unlink()
+        before[0].pop(other.relative_to(self.root))
+        self.assertEqual(before, (self.snapshot(), (self.work / "intermediate-ca.key").read_text()))
+
+    def test_chain_with_the_root_ca(self):
+        self.init()
+        ssl = self.pillar("shared/secrets/smtp.sls")["ssl"]["smtp-local"]
+        chain = ssl["combined"].strip() + "\n" + self.root_ca().read_text()
+        full = self.secrets / "full.sls"
+        full.write_text("full: |\n" + "".join(f"    {line}\n" for line in (chain + ssl["key"]).strip().split("\n")))
+        for command in ("replace-root-ca", "replace-intermediate-ca"):
+            self.tool(command, "--no-input")
+            content = self.pillar("shared/secrets/full.sls")["full"]
+            self.assertIn(self.root_ca().read_text().strip(), content)
+            self.assertIn((self.work / "intermediate-ca.crt").read_text().strip(), content)
+            self.assertEqual(3, content.count("BEGIN CERTIFICATE"))
+
+    def test_intermediate_ca_ends_with_the_root_ca(self):
+        self.init("--root-days=900")
+        self.tool("replace-intermediate-ca", "--no-input")
+        end = ("openssl", "x509", "-noout", "-checkend", str(901 * 86400), "-in", self.work / "intermediate-ca.crt")
+        self.assertEqual(1, subprocess.run(end, capture_output=True).returncode)
+        self.assertIn("expires within", self.tool("replace-intermediate-ca", "--no-input", "--intermediate-days=2000"))
 
 
 class AddGpgKeyTest(ToolTest):

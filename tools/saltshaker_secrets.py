@@ -8,6 +8,7 @@ import getpass
 import os
 import shlex
 import shutil
+import ssl
 import subprocess
 import sys
 import textwrap
@@ -537,26 +538,32 @@ def generate_root_ca(work_dir: Path, subject: str, days: int, key_type: str) -> 
     return key_path, cert_path
 
 
-def generate_intermediate_ca(work_dir: Path, subject: str, days: int, key_type: str, root_key: Path,
+def replace_root_ca_cert(work_dir: Path, old_cert: Path, days: int, key_type: str) -> tuple[Path, Path]:
+    """A new key and a self-signed certificate with the old root CA's subject."""
+    key_path = work_dir / "root-ca.key"
+    cert_path = work_dir / "root-ca.crt"
+    csr_path = work_dir / "root-ca.csr"
+    conf_path = work_dir / "root-ca.cnf"
+    write_openssl_conf(conf_path, build_ca_openssl_conf(""))
+    generate_openssl_private_key(key_path, key_type)
+    run(["openssl", "x509", "-x509toreq", "-in", str(old_cert), "-key", str(key_path), "-out", str(csr_path)])
+    run(["openssl", "x509", "-req", "-in", str(csr_path), "-signkey", str(key_path), "-out", str(cert_path),
+         "-days", str(days), "-sha384", "-extfile", str(conf_path), "-extensions", "v3_ca"])
+    return key_path, cert_path
+
+
+def generate_intermediate_ca(work_dir: Path, subject: str | Path, days: int, key_type: str, root_key: Path,
                              root_cert: Path) -> tuple[Path, Path]:
+    """subject is an openssl -subj value, or the certificate of the CA to replace, whose subject gets copied."""
     key_path = work_dir / "intermediate-ca.key"
     csr_path = work_dir / "intermediate-ca.csr"
     cert_path = work_dir / "intermediate-ca.crt"
     ext_path = work_dir / "intermediate-ca.ext"
     generate_openssl_private_key(key_path, key_type)
-    run(
-        [
-            "openssl",
-            "req",
-            "-new",
-            "-key",
-            str(key_path),
-            "-out",
-            str(csr_path),
-            "-subj",
-            subject,
-        ]
-    )
+    if isinstance(subject, Path):
+        run(["openssl", "x509", "-x509toreq", "-in", str(subject), "-key", str(key_path), "-out", str(csr_path)])
+    else:
+        run(["openssl", "req", "-new", "-key", str(key_path), "-out", str(csr_path), "-subj", subject])
     write_openssl_conf(ext_path, build_intermediate_ext())
     run(
         [
@@ -752,6 +759,11 @@ def cert_issuer(pem: str) -> str:
     return openssl_out(["x509", "-noout", "-issuer", "-nameopt", "RFC2253"], pem).strip().removeprefix("issuer=")
 
 
+def cert_days_left(pem: str) -> int:
+    not_after = openssl_out(["x509", "-noout", "-enddate"], pem).strip().removeprefix("notAfter=")
+    return int((ssl.cert_time_to_seconds(not_after) - time.time()) // 86400)
+
+
 def cert_public_key(pem: str) -> str:
     return openssl_out(["x509", "-noout", "-pubkey"], pem).strip()
 
@@ -803,8 +815,128 @@ def config_root_ca(config_pillar: Path, crypto_dir: Path) -> Optional[Path]:
     return crypto_dir / Path(m.group(1)).name if m else None
 
 
+def set_config_root_ca(config_pillar: Path, old_name: str, new_name: str) -> str:
+    """config.sls with the root CA new_name instead of old_name, both as the pinned and as an installed CA."""
+    content = config_pillar.read_text(encoding="utf-8")
+    content = re.sub(r'(service_rootca_cert\s*=\s*"[^"]*?)[^"/]+"', lambda m: f'{m.group(1)}{new_name}"', content, count=1)
+    install_list = re.search(r"install_generated_ca_certs\s*=\s*\[(.*?)\]", content, re.DOTALL)
+    if install_list is None:
+        raise RuntimeError(f"Unable to find install_generated_ca_certs in {config_pillar}")
+    url = "salt://basics/crypto/"
+    entries = re.findall(r"""["']([^"']+)["']""", install_list.group(1))
+    entries = [entry for entry in entries if entry not in (url + old_name, url + new_name)] + [url + new_name]
+    new_list = "install_generated_ca_certs = [\n" + "".join(f'    "{entry}",\n' for entry in entries) + "]"
+    return content[:install_list.start()] + new_list + content[install_list.end():]
+
+
+def find_intermediate_cas(secrets_dir: Path) -> List[str]:
+    """The intermediate CA certificate that init (or you) put into common.sls as the chain."""
+    common_sls = secrets_dir / "common.sls"
+    if not common_sls.exists():
+        return []
+    return [b.pem.strip() for b in find_pem_blocks(common_sls.read_text(encoding="utf-8"))
+            if b.kind == "CERTIFICATE" and cert_is_ca(b.pem)]
+
+
+def issued_by(cert_pem: str, ca_cert: Path) -> bool:
+    """Checked by signature, whether or not the certificate is still valid. Also true for the CA certificate itself."""
+    return subprocess.run(["openssl", "verify", "-no_check_time", "-partial_chain", "-CAfile", str(ca_cert)],
+                          input=cert_pem + "\n", text=True, capture_output=True).returncode == 0
+
+
+def reissue_certs(work_dir: Path, secrets_dir: Path, *, int_cert: Path, int_key: Path, root_cert: Path, old_cas: List[str],
+                  days: int, key_type: Optional[str], replace_ca: bool) -> tuple[dict[Path, str], List[tuple[str, str]]]:
+    """
+    Reissue every certificate in the secrets pillar that int_cert or one of old_cas issued, and replace old_cas in the
+    chains. This only returns the new contents of the files. replace_ca means that old_cas are going away, so it's an
+    error if anything that needs them would be left.
+    """
+    int_pem = load_pem(int_cert).strip()
+    root_pem = load_pem(root_cert).strip()
+    int_subject = cert_subject(int_pem)
+    issuing_cas = []
+    for i, pem in enumerate([int_pem] + [pem for pem in old_cas if pem.strip() != int_pem]):
+        path = work_dir / f"issuer-{i}.crt"
+        path.write_text(pem.strip() + "\n", encoding="utf-8")
+        issuing_cas.append(path)
+
+    # pass 1: the certificates these CAs issued, and their keys
+    new_contents: dict[Path, str] = {}
+    old_issuers = {int_subject} | ({cert_subject(pem) for pem in old_cas} if replace_ca else set())
+    renewed = []
+    for sls in sorted(secrets_dir.glob("*.sls")):
+        content = sls.read_text(encoding="utf-8")
+        blocks = find_pem_blocks(content)
+        replacements = {}
+        for cert in [b for b in blocks if b.kind == "CERTIFICATE" and not cert_is_ca(b.pem)]:
+            if not any(issued_by(cert.pem, ca) for ca in issuing_cas):
+                continue
+            pubkey = cert_public_key(cert.pem)
+            keys = [b for b in blocks if b.kind.endswith("PRIVATE KEY") and key_belongs_to(b.pem, pubkey)]
+            if not keys:
+                message = f"{sls}: no unencrypted private key for {cert_subject(cert.pem)}"
+                if replace_ca:
+                    raise ValueError(f"{message}, so it can't be reissued. Nothing was changed")
+                warn(f"{message}, skipping it", enabled=COLOR_ENABLED)
+                continue
+            info(f"Renewing {cert_subject(cert.pem)} in {sls.name}...", enabled=COLOR_ENABLED)
+            old_issuers.add(cert_issuer(cert.pem))
+            if cert_issuer(cert.pem) == cert_subject(root_pem) != int_subject:
+                warn(f"The root CA issued the old one itself. Make sure that {sls.name} adds the intermediate CA to the chain",
+                     enabled=COLOR_ENABLED)
+            new_key_type = key_type or key_spec_of(keys[0].pem)
+            if new_key_type in DEPRECATED_KEY_TYPES:
+                warn(f"Its key type {new_key_type} is deprecated. Use --key-type {DEFAULT_KEY_TYPE} to change it",
+                     enabled=COLOR_ENABLED)
+            new_cert, new_key = reissue_leaf_cert(work_dir, cert.pem, new_key_type, ca_cert=int_cert, ca_key=int_key,
+                                                  days=days)
+            replacements[cert.start] = new_cert
+            for key in keys:
+                replacements[key.start] = new_key
+            renewed.append((sls.name, cert_subject(cert.pem)))
+        if replacements:
+            new_contents[sls] = replace_pem_blocks(content, replacements)
+
+    if not renewed:
+        raise ValueError(f"No certificate in {secrets_dir} was issued by {int_subject}")
+
+    # pass 2: chain certificates (common.sls, inline chains) of the CA that issued the old certificates
+    for sls in sorted(secrets_dir.glob("*.sls")):
+        content = new_contents.get(sls, sls.read_text(encoding="utf-8"))
+        replacements = {}
+        for block in [b for b in find_pem_blocks(content) if b.kind == "CERTIFICATE" and cert_is_ca(b.pem)]:
+            if block.pem.strip() in (int_pem, root_pem) or cert_subject(block.pem) not in old_issuers:
+                continue
+            # a self-signed certificate is the root CA at the end of a chain
+            is_root = cert_subject(block.pem) == cert_issuer(block.pem)
+            replacements[block.start] = root_pem if is_root else int_pem
+        if replacements:
+            info(f"Updating the CA certificates in {sls.name}", enabled=COLOR_ENABLED)
+            new_contents[sls] = replace_pem_blocks(content, replacements)
+
+    # check before anything gets written
+    for sls in sorted(secrets_dir.glob("*.sls")):
+        content = new_contents.get(sls, sls.read_text(encoding="utf-8"))
+        for cert in [b for b in find_pem_blocks(content) if b.kind == "CERTIFICATE"]:
+            if replace_ca and any(issued_by(cert.pem, ca) for ca in issuing_cas[1:]):
+                raise ValueError(f"{sls}: {cert_subject(cert.pem)} still needs the old CA. Replace or remove it first. "
+                                 "Nothing was changed")
+            if sls not in new_contents or cert_is_ca(cert.pem) or cert_issuer(cert.pem) != int_subject:
+                continue
+            verify = subprocess.run(["openssl", "verify", "-CAfile", str(root_cert), "-untrusted", str(int_cert)],
+                                    input=cert.pem + "\n", text=True, capture_output=True)
+            if verify.returncode != 0:
+                raise RuntimeError(f"The renewed certificate in {sls} doesn't verify: {verify.stdout}{verify.stderr}")
+    return new_contents, renewed
+
+
+def print_renewed(renewed: List[tuple[str, str]], days: int) -> None:
+    ok(f"Renewed {len(renewed)} certificate(s), valid for {days} days:", enabled=COLOR_ENABLED)
+    for name, subject in renewed:
+        print(f"- {name}: {subject}")
+
+
 def renew_certs(args: argparse.Namespace) -> None:
-    color_enabled = COLOR_ENABLED
     secrets_dir = Path(args.secrets_dir or DEFAULT_SECRETS_DIR)
     crypto_dir = Path(args.crypto_dir or DEFAULT_CRYPTO_DIR)
     config_pillar = Path(args.config_pillar or DEFAULT_CONFIG_PILLAR)
@@ -812,110 +944,165 @@ def renew_certs(args: argparse.Namespace) -> None:
     if which("openssl") is None:
         raise FileNotFoundError("Required tool not found in PATH: openssl")
 
-    banner("SaltShaker Renew Certificates", enabled=color_enabled)
+    banner("SaltShaker Renew Certificates", enabled=COLOR_ENABLED)
     print("Reissues every certificate in the secrets pillar that the intermediate CA issued, with a new key, the same "
           "names and a new validity period.\n")
 
     prepare_work_dir(work_dir)
-    # the intermediate CA certificate that init (or you) put into common.sls as the chain
-    common_sls = secrets_dir / "common.sls"
-    current_cas = [b.pem for b in find_pem_blocks(common_sls.read_text(encoding="utf-8"))
-                   if b.kind == "CERTIFICATE" and cert_is_ca(b.pem)] if common_sls.exists() else []
-    if args.intermediate_ca_cert:
-        int_cert = Path(args.intermediate_ca_cert)
-    else:
-        if len(current_cas) != 1:
-            raise ValueError(f"Unable to find the intermediate CA certificate in {common_sls}. Pass --intermediate-ca-cert")
-        int_cert = work_dir / "renew-intermediate-ca.crt"
-        int_cert.write_text(current_cas[0] + "\n", encoding="utf-8")
+    current_cas = find_intermediate_cas(secrets_dir)
     int_key = Path(args.intermediate_ca_key or work_dir / "intermediate-ca.key")
     if not int_key.exists():
         raise FileNotFoundError(
             f"{int_key} doesn't exist. Pass --intermediate-ca-key; init keeps the key of a generated intermediate CA "
-            f"in {work_dir} unless clean --all removed it."
+            f"in {work_dir} unless clean --all removed it. If the key is lost, use replace-intermediate-ca."
         )
     root_cert = Path(args.root_ca_cert) if args.root_ca_cert else config_root_ca(config_pillar, crypto_dir)
     if root_cert is None:
         raise ValueError(f"Unable to find service_rootca_cert in {config_pillar}. Pass --root-ca-cert")
 
-    with tempfile.TemporaryDirectory(prefix="renew-ca-", dir=work_dir) as ca_dir:
+    with tempfile.TemporaryDirectory(prefix="renew-ca-", dir=work_dir) as tmp:
+        staging_dir = Path(tmp)
+        if args.intermediate_ca_cert:
+            int_cert = Path(args.intermediate_ca_cert)
+        else:
+            if len(current_cas) != 1:
+                raise ValueError(f"Unable to find the intermediate CA certificate in {secrets_dir / 'common.sls'}. "
+                                 "Pass --intermediate-ca-cert")
+            int_cert = staging_dir / "intermediate-ca.crt"
+            int_cert.write_text(current_cas[0] + "\n", encoding="utf-8")
         ca_key = prepare_existing_intermediate_ca(
-            Path(ca_dir), root_cert=root_cert, intermediate_cert=int_cert, intermediate_key=int_key,
+            staging_dir, root_cert=root_cert, intermediate_cert=int_cert, intermediate_key=int_key,
             passphrase_file=args.intermediate_ca_key_passphrase_file, leaf_days=args.leaf_days,
         )
-        int_pem = load_pem(int_cert).strip()
-        int_subject = cert_subject(int_pem)
-        # Certificates to renew are the ones issued by this intermediate CA or by the one currently in common.sls
-        # (when a new intermediate CA replaces it).
-        issuing_cas = []
-        for i, pem in enumerate([int_pem] + [pem for pem in current_cas if pem.strip() != int_pem]):
-            path = Path(ca_dir) / f"issuer-{i}.crt"
-            path.write_text(pem.strip() + "\n", encoding="utf-8")
-            issuing_cas.append(path)
-
-        # pass 1: the certificates the intermediate CA issued, and their keys
-        new_contents: dict[Path, str] = {}
-        old_issuers = {int_subject}
-        renewed = []
-        for sls in sorted(secrets_dir.glob("*.sls")):
-            content = sls.read_text(encoding="utf-8")
-            blocks = find_pem_blocks(content)
-            replacements = {}
-            for cert in [b for b in blocks if b.kind == "CERTIFICATE" and not cert_is_ca(b.pem)]:
-                # checked by signature, whether or not the certificate is still valid
-                if not any(subprocess.run(["openssl", "verify", "-no_check_time", "-partial_chain", "-CAfile", str(ca)],
-                                          input=cert.pem + "\n", text=True, capture_output=True).returncode == 0
-                           for ca in issuing_cas):
-                    continue
-                pubkey = cert_public_key(cert.pem)
-                keys = [b for b in blocks if b.kind.endswith("PRIVATE KEY") and key_belongs_to(b.pem, pubkey)]
-                if not keys:
-                    warn(f"{sls}: no unencrypted private key for {cert_subject(cert.pem)}, skipping it",
-                         enabled=color_enabled)
-                    continue
-                info(f"Renewing {cert_subject(cert.pem)} in {sls.name}...", enabled=color_enabled)
-                old_issuers.add(cert_issuer(cert.pem))
-                key_type = args.key_type or key_spec_of(keys[0].pem)
-                if key_type in DEPRECATED_KEY_TYPES:
-                    warn(f"Its key type {key_type} is deprecated. Use --key-type {DEFAULT_KEY_TYPE} to change it",
-                         enabled=color_enabled)
-                new_cert, new_key = reissue_leaf_cert(work_dir, cert.pem, key_type, ca_cert=int_cert, ca_key=ca_key,
-                                                      days=args.leaf_days)
-                replacements[cert.start] = new_cert
-                for key in keys:
-                    replacements[key.start] = new_key
-                renewed.append((sls.name, cert_subject(cert.pem)))
-            if replacements:
-                new_contents[sls] = replace_pem_blocks(content, replacements)
-
-        if not renewed:
-            raise ValueError(f"No certificate in {secrets_dir} was issued by {int_subject}")
-
-        # pass 2: chain certificates (common.sls, inline chains) of the CA that issued the old certificates
-        for sls in sorted(secrets_dir.glob("*.sls")):
-            content = new_contents.get(sls, sls.read_text(encoding="utf-8"))
-            replacements = {b.start: int_pem for b in find_pem_blocks(content)
-                            if b.kind == "CERTIFICATE" and b.pem.strip() != int_pem and cert_is_ca(b.pem)
-                            and cert_subject(b.pem) in old_issuers}
-            if replacements:
-                info(f"Updating the intermediate CA certificate in {sls.name}", enabled=color_enabled)
-                new_contents[sls] = replace_pem_blocks(content, replacements)
-
-        # check before writing anything
-        for sls, content in new_contents.items():
-            for cert in [b for b in find_pem_blocks(content) if b.kind == "CERTIFICATE" and not cert_is_ca(b.pem)]:
-                if cert_issuer(cert.pem) != int_subject:
-                    continue
-                verify = subprocess.run(["openssl", "verify", "-CAfile", str(root_cert), "-untrusted", str(int_cert)],
-                                        input=cert.pem + "\n", text=True, capture_output=True)
-                if verify.returncode != 0:
-                    raise RuntimeError(f"The renewed certificate in {sls} doesn't verify: {verify.stdout}{verify.stderr}")
+        new_contents, renewed = reissue_certs(
+            staging_dir, secrets_dir, int_cert=int_cert, int_key=ca_key, root_cert=root_cert, old_cas=current_cas,
+            days=args.leaf_days, key_type=args.key_type, replace_ca=False,
+        )
 
     for sls, content in new_contents.items():
         write_file(sls, content, force=True)
-    ok(f"Renewed {len(renewed)} certificate(s), valid for {args.leaf_days} days:", enabled=color_enabled)
-    for name, subject in renewed:
-        print(f"- {name}: {subject}")
+    print_renewed(renewed, args.leaf_days)
+
+
+def replace_ca(args: argparse.Namespace) -> None:
+    """replace-intermediate-ca and replace-root-ca. A new root CA always comes with a new intermediate CA."""
+    replace_root = args.command == "replace-root-ca"
+    secrets_dir = Path(args.secrets_dir or DEFAULT_SECRETS_DIR)
+    crypto_dir = Path(args.crypto_dir or DEFAULT_CRYPTO_DIR)
+    config_pillar = Path(args.config_pillar or DEFAULT_CONFIG_PILLAR)
+    work_dir = Path(args.work_dir or DEFAULT_WORK_DIR)
+    if which("openssl") is None:
+        raise FileNotFoundError("Required tool not found in PATH: openssl")
+
+    banner(f"SaltShaker Replace {'Root' if replace_root else 'Intermediate'} CA", enabled=COLOR_ENABLED)
+    print(f"Generates a new {'root and intermediate CA' if replace_root else 'intermediate CA'} with the same names and "
+          "reissues every certificate in the secrets pillar that the old one issued.\n")
+
+    old_root = config_root_ca(config_pillar, crypto_dir)
+    if old_root is None or not old_root.is_file():
+        raise ValueError(f"Unable to find the root CA: {config_pillar} has to set service_rootca_cert to a file in "
+                         f"{crypto_dir}")
+    current_cas = find_intermediate_cas(secrets_dir)
+    if len(current_cas) != 1:
+        raise ValueError(f"Unable to find the intermediate CA certificate in {secrets_dir / 'common.sls'}")
+
+    # A generated root CA is replaced in place, so servers stop trusting the old one. Others, like the tracked
+    # maurusnet-rootca.crt, may have more uses than this, so those files stay and the new one gets its own name.
+    suffix = "-generated.crt"
+    new_root = old_root if old_root.name.endswith(suffix) else old_root.with_name(old_root.stem + suffix)
+    if replace_root and new_root != old_root and new_root.exists():
+        raise FileExistsError(f"{new_root} exists, but {config_pillar} uses {old_root.name}. Remove it if it isn't needed")
+
+    prepare_work_dir(work_dir)
+    with tempfile.TemporaryDirectory(prefix="replace-ca-", dir=work_dir) as tmp:
+        staging_dir = Path(tmp)
+        if replace_root:
+            info("Generating root CA...", enabled=COLOR_ENABLED)
+            root_key, root_cert = replace_root_ca_cert(staging_dir, old_root, args.root_days, args.key_type)
+        else:
+            root_cert = old_root
+            root_key = Path(args.root_ca_key or work_dir / "root-ca.key")
+            if not root_key.exists():
+                raise FileNotFoundError(f"{root_key} doesn't exist. Pass the key of {old_root} with --root-ca-key. If it's "
+                                        "lost, use replace-root-ca.")
+        root_days_left = cert_days_left(load_pem(root_cert))
+        if root_days_left < 1:
+            raise ValueError(f"{root_cert} is expired or expires today. Use replace-root-ca")
+        # by default, don't outlive the root CA
+        int_days = args.intermediate_days or min(DEFAULT_CA_DAYS, root_days_left)
+        if not replace_root:
+            root_key = prepare_existing_root_ca(staging_dir, root_cert=root_cert, root_key=root_key,
+                                                passphrase_file=args.root_ca_key_passphrase_file,
+                                                intermediate_days=int_days)
+        if int_days < args.leaf_days:
+            warn(f"The intermediate CA is only valid for {int_days} days, less than the certificates it issues. "
+                 "Those will stop validating with it", enabled=COLOR_ENABLED)
+        info("Generating intermediate CA...", enabled=COLOR_ENABLED)
+        old_int = staging_dir / "old-intermediate-ca.crt"
+        old_int.write_text(current_cas[0] + "\n", encoding="utf-8")
+        int_key, int_cert = generate_intermediate_ca(staging_dir, old_int, int_days, args.key_type, root_key, root_cert)
+        new_contents, renewed = reissue_certs(
+            staging_dir, secrets_dir, int_cert=int_cert, int_key=int_key, root_cert=root_cert,
+            old_cas=current_cas + ([load_pem(old_root)] if replace_root else []),
+            days=args.leaf_days, key_type=args.key_type, replace_ca=True,
+        )
+        if replace_root:
+            new_contents[new_root] = load_pem(root_cert)
+            if new_root != old_root:
+                new_contents[config_pillar] = set_config_root_ca(config_pillar, old_root.name, new_root.name)
+
+        # Everything is generated. From here on, this only writes files. The CA goes first, because the certificates
+        # are useless without it.
+        names = (["root-ca.crt", "root-ca.key"] if replace_root else []) + ["intermediate-ca.crt", "intermediate-ca.key"]
+        backup_dir = work_dir / f"replaced-{new_run_id()}"
+        for name in names:
+            if (work_dir / name).exists():
+                backup_dir.mkdir(mode=0o700, exist_ok=True)
+                os.replace(work_dir / name, backup_dir / name)
+            write_file(work_dir / name, load_pem(staging_dir / name), force=True, private=name.endswith(".key"))
+
+    for path, content in new_contents.items():
+        write_file(path, content, force=True)
+    print_renewed(renewed, args.leaf_days)
+    print_replace_ca_steps(
+        replace_root=replace_root, new_root=new_root, work_dir=work_dir, backup_dir=backup_dir,
+        old_root_stays=old_root.name if new_root != old_root and ca_installed_by_shared_pillar(config_pillar, old_root.name)
+        else None,
+    )
+
+
+def print_replace_ca_steps(*, replace_root: bool, new_root: Path, work_dir: Path, backup_dir: Path,
+                           old_root_stays: Optional[str]) -> None:
+    steps = ["Commit the changes in the secrets submodule and in this repository, and update both on the Salt master."]
+    if replace_root:
+        steps += [
+            "Run a highstate on all servers: salt '*' state.highstate\n"
+            "Until every server has the new root CA, servers don't trust each other's certificates. Errors from states "
+            "that use Vault or PostgreSQL are expected.",
+            "Reboot all servers, or restart every service that uses TLS. Running services still use the old CA.",
+            "Unseal Vault.",
+            "Run the highstate again. It should finish without errors now.",
+            f"Install {new_root} on every other machine that connects to these services, like your own computer.",
+        ]
+    else:
+        steps += [
+            "Run a highstate on all servers: salt '*' state.highstate\n"
+            "The root CA is the same, so servers keep trusting each other.",
+            "Reboot all servers, or restart every service that uses TLS. Running services may still use the old "
+            "certificates.",
+            "Unseal Vault.",
+        ]
+    print("\n" + style("What you have to do now:", BOLD, enabled=COLOR_ENABLED))
+    for number, step in enumerate(steps, 1):
+        print(textwrap.indent(f"{number}. " + step.replace("\n", "\n   "), "  "))
+    print()
+    keys = [work_dir / "root-ca.key"] * replace_root + [work_dir / "intermediate-ca.key"]
+    print(f"- Keep {' and '.join(str(key) for key in keys)} safe (outside the repository).")
+    if backup_dir.exists():
+        print(f"- The old CA is in {backup_dir}. Remove it with `saltshaker_secrets.py clean` when everything works.")
+    if old_root_stays:
+        print(f"- Servers also keep trusting {old_root_stays}, because srv/pillar/shared/ssl.sls installs it. Remove it "
+              "there when nothing needs it anymore.")
 
 
 def write_stub(path: Path, content: str) -> None:
@@ -2283,6 +2470,34 @@ def build_parser() -> argparse.ArgumentParser:
     renew_parser.add_argument("--key-type", help="Key type of the new certificates: an EC curve name or rsa:<bits> "
                                                  "(Default: the type of the old key)")
     renew_parser.set_defaults(func=renew_certs)
+
+    for name, label in (("replace-intermediate-ca", "intermediate CA"), ("replace-root-ca", "root and intermediate CA")):
+        replace_parser = sub.add_parser(
+            name,
+            parents=[common, secrets],
+            help=f"Generate a new {label} and reissue all certificates",
+            description=f"Generate a new {label} with the same subject, and reissue every certificate in the secrets "
+                        "pillar that the old one issued. Explains how to get them onto the servers afterwards.",
+        )
+        if name == "replace-root-ca":
+            replace_parser.add_argument("--root-days", type=int, default=DEFAULT_CA_DAYS,
+                                        help="Validity of the root CA (Default: %(default)s)")
+        else:
+            replace_parser.add_argument("--root-ca-key", metavar="PATH",
+                                        help="(Default: root-ca.key in the work dir, where init leaves it)")
+            replace_parser.add_argument("--root-ca-key-passphrase-file", metavar="PATH",
+                                        help=f"For an encrypted key. Alternatively set {ROOT_CA_KEY_PASSPHRASE_ENV}")
+        replace_parser.add_argument("--intermediate-days", type=int,
+                                    help=f"Validity of the intermediate CA (Default: {DEFAULT_CA_DAYS}, or as long as "
+                                         "the root CA)")
+        replace_parser.add_argument("--leaf-days", type=int, default=825,
+                                    help="Validity of the certificates (Default: %(default)s)")
+        replace_parser.add_argument("--key-type", default=DEFAULT_KEY_TYPE,
+                                    help="Key type of the CAs and certificates: an EC curve name or rsa:<bits> "
+                                         "(Default: %(default)s)")
+        replace_parser.add_argument("--crypto-dir")
+        replace_parser.add_argument("--config-pillar")
+        replace_parser.set_defaults(func=replace_ca)
 
     clean_parser = sub.add_parser("clean", parents=[common], help="Remove generated working artifacts")
     clean_parser.add_argument("--all", action="store_true",
