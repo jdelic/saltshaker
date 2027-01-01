@@ -87,6 +87,9 @@ install-certificates-{{salt['file.basename'](cert)}}:
         - mode: '0644'
         - require:
             - file: localca-location
+        # a replaced CA keeps its file name, so add-certificate doesn't change anything then
+        - onchanges_in:
+            - cmd: require-ssl-certificates
 
 
 add-certificate-{{salt['file.basename'](cert)}}:

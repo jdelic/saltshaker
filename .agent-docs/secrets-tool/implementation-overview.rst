@@ -26,7 +26,8 @@ CLI Shape
 - Entry point: ``saltshaker/tools/saltshaker_secrets.py`` (Python).
 - The tool is a single file that only uses Python's standard library. Its tests are in ``.tests/secrets-tool`` and run it
   as a command: ``python3 .tests/secrets-tool/test_saltshaker_secrets.py``.
-- Subcommands: ``init`` (interactive by default), ``update-acme``, ``add-gpg-key``, ``renew-certs``, ``clean``.
+- Subcommands: ``init`` (interactive by default), ``update-acme``, ``add-gpg-key``, ``renew-certs``,
+  ``replace-intermediate-ca``, ``replace-root-ca``, ``clean``.
 - Options every subcommand takes (after the subcommand name): ``--verbose``, ``--color``/``--no-color``,
   ``--no-input`` (never prompt; use defaults where there are any and fail naming the missing option otherwise) and
   ``--work-dir``. ``--no-input`` can't be combined with ACME (certbot shows DNS records to create) or with searching
@@ -77,8 +78,19 @@ CLI Shape
   intermediate CA defaults to the certificate in ``common.sls`` and ``intermediate-ca.key`` in the work dir, and must
   chain to the root CA ``config.sls`` installs (or ``--root-ca-cert``). A new intermediate CA
   (``--intermediate-ca-cert``/``--intermediate-ca-key``) also replaces the old one in ``common.sls`` and inline chains.
-  After the intermediate CA itself expires: ``init --root-ca-cert ... --root-ca-key ...`` for a new one, then
-  ``renew-certs`` with it.
+- ``replace-intermediate-ca`` and ``replace-root-ca`` generate a new CA with the same subject and reissue everything the
+  old one issued, in one run. They share ``reissue_certs()`` with ``renew-certs``, print what has to happen on the
+  servers, and change nothing if a certificate in the pillar would be left without its CA.
+
+  - ``replace-intermediate-ca`` needs the root CA's key (``--root-ca-key``, default ``root-ca.key`` in the work dir).
+    ``replace-root-ca`` needs no old key, and also replaces the intermediate CA.
+  - There is no phase in which servers trust both root CAs. Connections between servers fail from the first highstate
+    until all servers have the new root CA and were rebooted. That's a deliberate simplification.
+  - A root CA named ``*-generated.crt`` is replaced in place, so servers stop trusting the old one. Any other file, like
+    ``maurusnet-rootca.crt``, stays, because it may have other uses (APT repositories). The new one is called
+    ``<name>-generated.crt`` and ``config.sls`` is updated.
+  - The old CA is moved to ``replaced-<run id>`` in the work dir until ``clean`` removes it.
+  - ``--key-type`` applies to the CAs and the certificates and defaults to ``secp384r1``.
 - ``clean`` keeps the CA certificates and keys in the work dir (``renew-certs`` needs them) unless ``--all`` is given. It
   only touches the default work dir and directories the tool created (they contain ``.saltshaker-secrets-workdir``).
 - Placeholders and stubs (``live-ssl.sls`` without ACME, ``smtp-relay.sls``, ``gpg-package-signing.sls`` with
