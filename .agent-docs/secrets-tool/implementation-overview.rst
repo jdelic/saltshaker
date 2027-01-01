@@ -24,16 +24,20 @@ Scope
 CLI Shape
 ---------
 - Entry point: ``saltshaker/tools/saltshaker_secrets.py`` (Python).
+- The tool is a single file that only uses Python's standard library. Its tests are in ``.tests/secrets-tool`` and run it
+  as a command: ``python3 .tests/secrets-tool/test_saltshaker_secrets.py``.
 - Subcommands: ``init`` (interactive by default), ``update-acme``, ``add-gpg-key``, ``renew-certs``, ``clean``.
 - Options every subcommand takes (after the subcommand name): ``--verbose``, ``--color``/``--no-color``,
   ``--no-input`` (never prompt; use defaults where there are any and fail naming the missing option otherwise) and
-  ``--work-dir``. ``init``, ``update-acme`` and ``add-gpg-key`` also take ``--secrets-dir``.
+  ``--work-dir``. ``--no-input`` can't be combined with ACME (certbot shows DNS records to create) or with searching
+  the keyserver by email (gpg asks which key to use). ``init``, ``update-acme`` and ``add-gpg-key`` also take ``--secrets-dir``.
 - ``--force`` exists only on ``init`` and means "overwrite existing output files". ``update-acme`` always replaces
   ``live-ssl.sls`` and ``add-gpg-key`` always replaces a key with the same ``--name``, because updating is what they
   are for.
 - Existing public keys use the same option names everywhere: a source (``keyring``, ``keyserver``, ``url`` or
   ``file``), a key ID for the keyring and keyserver sources, a URL or a file. The source defaults to what the other
-  options imply (a key ID alone means the local keyring).
+  options imply (a key ID alone means the local keyring). The key must be able to encrypt: expired, revoked and
+  sign-only keys are refused, and so is a key ID that matches more than one usable key.
 
   - ``add-gpg-key [--source S] [--key-id ID | --url URL | --file PATH] [--gpg-home PATH] [--name NAME]``
   - ``init``: ``--backup-key-source`` (also ``generate``), ``--backup-key-id``, ``--backup-key-url``,
@@ -44,10 +48,11 @@ CLI Shape
   ``--backup-key-*`` options plus ``--backup-key-export-secret PATH``/``--no-backup-key-export-secret``.
 - Passphrases are never command line options. They come from ``--signing-key-passphrase-file``/
   ``--backup-key-passphrase-file``, from ``SALTSHAKER_SIGNING_KEY_PASSPHRASE``/``SALTSHAKER_BACKUP_KEY_PASSPHRASE``,
-  or from a hidden prompt, and they reach gpg on stdin. The "repeat without prompts" command ``init`` prints never
+  or from a hidden prompt, and they reach gpg on stdin. The command to repeat the run that ``init`` prints never
   contains them.
-- ``init`` collects every answer (and fetches an existing backup key) before it writes anything, so a missing value
-  doesn't leave a half-initialized secrets directory.
+- ``init`` collects every answer and generates everything in a temporary directory in the work dir before it writes
+  anything, so a missing value or a failing gpg or certbot doesn't leave a half-initialized secrets directory. Only
+  the CA it generated is kept in the work dir. The decrypted copy of an existing CA's key never is.
 - An existing CA, instead of generating a root and intermediate CA:
 
   - a root CA: ``--root-ca-cert`` and ``--root-ca-key`` (``--root-ca-key-passphrase-file`` or
@@ -61,7 +66,8 @@ CLI Shape
   install it already.
 - Validity: generated root and intermediate CAs 3650 days (``--root-days``, ``--intermediate-days``), service and dev
   wildcard certificates 825 days (``--leaf-days``).
-- Without ``--force``, ``init`` refuses before generating anything if any of its output files exists.
+- Without ``--force``, ``init`` refuses before generating anything if any of its output files exists. Complete Vagrant
+  preseed key pairs, like the tracked ones for the default domain, are kept instead.
 - ``renew-certs`` reissues every certificate in the secrets pillar that the intermediate CA (or the one currently
   in ``common.sls``) issued, valid or expired: a new key of the same type, the old subject and subjectAltName, and
   ``--leaf-days`` validity. It only replaces PEM blocks, so hand-written pillar files keep their structure. The
@@ -70,11 +76,13 @@ CLI Shape
   (``--intermediate-ca-cert``/``--intermediate-ca-key``) also replaces the old one in ``common.sls`` and inline chains.
   After the intermediate CA itself expires: ``init --root-ca-cert ... --root-ca-key ...`` for a new one, then
   ``renew-certs`` with it.
-- ``clean`` keeps the CA certificates and keys in the work dir (``renew-certs`` needs them) unless ``--all`` is given.
+- ``clean`` keeps the CA certificates and keys in the work dir (``renew-certs`` needs them) unless ``--all`` is given. It
+  only touches the default work dir and directories the tool created (they contain ``.saltshaker-secrets-workdir``).
 - Placeholders and stubs (``live-ssl.sls`` without ACME, ``smtp-relay.sls``, ``gpg-package-signing.sls`` with
   ``--no-signing-key``) are only written when the file doesn't exist, even with ``--force``, so they never replace
   real settings. The backup key is merged into ``gpg-installed-keys.sls`` like ``add-gpg-key`` does.
-- Other ``init`` options: ``--dev-domain`` (e.g. ``maurusnet.test``), ``--prod-domains`` (comma list; an empty value
+- Other ``init`` options: ``--dev-domain`` (e.g. ``maurusnet.test``; has to end in ``.test``, because
+  ``top.sls`` targets development machines with ``*.test``), ``--prod-domains`` (comma list; an empty value
   means none), ``--internal-domain`` (defaults to a sanitized form of the first prod domain such as
   ``maurusnet.internal``), ``--crypto-dir``, ``--config-pillar``, ``--vagrantfile``, ``--preseed-keys-dir``, CA
   subject fields, validity periods, ``--fetch-acme`` and ``--acme-email``. ACME uses the manual DNS challenge only.

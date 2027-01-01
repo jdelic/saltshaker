@@ -19,7 +19,7 @@ base:
         - ignore_missing: True
         - shared.secrets.gpg-installed-keys
 
-    'saltmaster*.maurusnet.test':
+    'saltmaster*.test':
         - shared.secrets.vault-ssl
 
     'roles:database':

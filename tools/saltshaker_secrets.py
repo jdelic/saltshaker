@@ -17,7 +17,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from shutil import which
-from typing import Iterable, List, Optional
+from typing import Any, Iterable, List, Optional
 import re
 
 
@@ -51,6 +51,7 @@ ROOT_CA_KEY_PASSPHRASE_ENV = "SALTSHAKER_ROOT_CA_KEY_PASSPHRASE"
 DEFAULT_CA_DAYS = 3650
 # what clean keeps by default, because renew-certs (and a new intermediate CA) needs them
 CA_FILES = {"root-ca.crt", "root-ca.key", "intermediate-ca.crt", "intermediate-ca.key"}
+WORK_DIR_MARKER = ".saltshaker-secrets-workdir"
 GPG_KEY_TYPES = ["ed25519", "rsa"]
 KEY_SOURCES = ["keyring", "keyserver", "url", "file"]
 
@@ -152,20 +153,25 @@ def print_captured_output(stdout: str, stderr: str) -> None:
             sys.stderr.write("\n")
 
 
-def run(cmd: List[str], *, cwd: Optional[Path] = None, input_text: Optional[str] = None) -> None:
-    """input_text is passed on stdin. Use it for secrets: the command line is printed and visible in ps."""
+def run(cmd: List[str], *, cwd: Optional[Path] = None, input_text: Optional[str] = None,
+        interactive: bool = False) -> None:
+    """
+    input_text is passed on stdin. Use it for secrets: the command line is printed and visible in ps.
+    interactive is for programs that talk to the operator, so their output must not be captured.
+    """
+    show_output = VERBOSE or interactive
     display = " ".join(shlex.quote(part) for part in cmd)
     print()
-    print(command_label(f"[cmd] {display}"))
+    print(command_label(f"[cmd] {display}"), flush=True)
     result = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
         check=False,
         text=True,
-        capture_output=not VERBOSE,
+        capture_output=not show_output,
         input=input_text,
     )
-    if VERBOSE:
+    if show_output:
         if result.returncode != 0:
             raise subprocess.CalledProcessError(result.returncode, cmd)
         print()
@@ -183,6 +189,23 @@ def run(cmd: List[str], *, cwd: Optional[Path] = None, input_text: Optional[str]
 
 def ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
+
+
+def prepare_work_dir(path: Path) -> None:
+    """Create the work dir and mark it as ours, so clean never empties a directory that holds other things."""
+    if path.exists() and any(path.iterdir()):
+        return
+    ensure_dir(path)
+    os.chmod(path, 0o700)
+    (path / WORK_DIR_MARKER).touch()
+
+
+def temporary_gpg_home() -> tempfile.TemporaryDirectory[str]:
+    """
+    A throwaway GnuPG home. It's in the system's temp dir instead of the work dir, because gpg's sockets go in there on
+    systems without /run/user, and their paths can't be longer than about 100 characters.
+    """
+    return tempfile.TemporaryDirectory(prefix="gpg-")
 
 
 def prepare_gpg_homedir(path: Path) -> None:
@@ -329,10 +352,14 @@ def append_bool_option(cmd: List[str], flag: str, value: Optional[bool]) -> None
     cmd.append(flag if value else f"--no-{flag.removeprefix('--')}")
 
 
-def write_file(path: Path, content: str, *, force: bool) -> None:
+def write_file(path: Path, content: str, *, force: bool, private: bool = False) -> None:
+    """private files are only readable by their owner. Pillar files aren't private: the Salt master reads them."""
     if path.exists() and not force:
         raise FileExistsError(f"Refusing to overwrite {path}. Use --force to replace.")
     ensure_dir(path.parent)
+    if private:
+        path.touch(mode=0o600)
+        os.chmod(path, 0o600)
     path.write_text(content, encoding="utf-8")
 
 
@@ -394,6 +421,19 @@ def build_leaf_ext_raw(san_line: str) -> str:
     ) + san
 
 
+def san_config_value(cert_pem: str) -> str:
+    """A certificate's subjectAltName as an openssl config value. openssl prints some types differently than it reads them."""
+    lines = openssl_out(["x509", "-noout", "-ext", "subjectAltName"], cert_pem).splitlines()
+    names = []
+    for name in lines[1].strip().split(", ") if len(lines) > 1 else []:
+        kind, _, value = name.partition(":")
+        kind = {"IP Address": "IP", "Registered ID": "RID"}.get(kind, kind)
+        if kind not in ("DNS", "IP", "RID", "URI", "email"):
+            raise ValueError(f"Unable to copy the subjectAltName '{name}' of {cert_subject(cert_pem)}")
+        names.append(f"{kind}:{value}")
+    return ", ".join(names)
+
+
 def write_openssl_conf(path: Path, content: str) -> None:
     ensure_dir(path.parent)
     path.write_text(content, encoding="utf-8")
@@ -432,14 +472,10 @@ def generate_openssl_private_key(key_path: Path, curve_or_algorithm: str) -> Non
     )
 
 
-def generate_vagrant_preseed_keypair(preseed_dir: Path, hostname: str, *, force: bool) -> tuple[Path, Path]:
+def generate_vagrant_preseed_keypair(preseed_dir: Path, hostname: str) -> tuple[Path, Path]:
     ensure_dir(preseed_dir)
     private_key = preseed_dir / f"{hostname}.pem"
     public_key = preseed_dir / f"{hostname}.pub"
-    if not force and (private_key.exists() or public_key.exists()):
-        raise FileExistsError(
-            f"Refusing to overwrite {private_key if private_key.exists() else public_key}. Use --force to replace."
-        )
     run(["openssl", "genrsa", "-out", str(private_key), "2048"])
     run(["openssl", "rsa", "-in", str(private_key), "-pubout", "-out", str(public_key)])
     return private_key, public_key
@@ -453,7 +489,7 @@ def vagrant_machine_hostnames(dev_domain: str) -> List[str]:
     ]
 
 
-def update_vagrantfile_testing_domain(vagrantfile: Path, dev_domain: str) -> None:
+def vagrantfile_with_testing_domain(vagrantfile: Path, dev_domain: str) -> str:
     if not vagrantfile.exists():
         raise FileNotFoundError(f"Vagrantfile not found: {vagrantfile}")
     content = vagrantfile.read_text(encoding="utf-8")
@@ -466,7 +502,7 @@ def update_vagrantfile_testing_domain(vagrantfile: Path, dev_domain: str) -> Non
     )
     if count != 1:
         raise RuntimeError(f"Unable to update {vagrantfile}: missing $testing_domain assignment")
-    vagrantfile.write_text(updated, encoding="utf-8")
+    return updated
 
 
 def generate_root_ca(work_dir: Path, subject: str, days: int, ec_curve: str) -> tuple[Path, Path]:
@@ -713,8 +749,16 @@ def cert_issuer(pem: str) -> str:
     return openssl_out(["x509", "-noout", "-issuer", "-nameopt", "RFC2253"], pem).strip().removeprefix("issuer=")
 
 
-def public_key_of(pem: str, *, is_cert: bool) -> str:
-    return openssl_out(["x509", "-noout", "-pubkey"] if is_cert else ["pkey", "-pubout"], pem).strip()
+def cert_public_key(pem: str) -> str:
+    return openssl_out(["x509", "-noout", "-pubkey"], pem).strip()
+
+
+def key_belongs_to(key_pem: str, public_key: str) -> bool:
+    """False as well for keys that openssl can't read, like encrypted ones. The empty passphrase avoids a prompt."""
+    try:
+        return openssl_out(["pkey", "-pubout", "-passin", "pass:"], key_pem).strip() == public_key
+    except subprocess.CalledProcessError:
+        return False
 
 
 def key_spec_of(key_pem: str) -> str:
@@ -741,8 +785,7 @@ def reissue_leaf_cert(work_dir: Path, old_cert: str, old_key: str, *, ca_cert: P
         generate_openssl_private_key(tmp / "new.key", key_spec_of(old_key))
         run(["openssl", "x509", "-x509toreq", "-in", str(tmp / "old.crt"), "-key", str(tmp / "new.key"),
              "-out", str(tmp / "new.csr")])
-        san = openssl_out(["x509", "-noout", "-ext", "subjectAltName"], old_cert).splitlines()
-        write_openssl_conf(tmp / "new.ext", build_leaf_ext_raw(san[1].strip() if len(san) > 1 else ""))
+        write_openssl_conf(tmp / "new.ext", build_leaf_ext_raw(san_config_value(old_cert)))
         run(["openssl", "x509", "-req", "-in", str(tmp / "new.csr"), "-CA", str(ca_cert), "-CAkey", str(ca_key),
              "-CAserial", str(work_dir / "intermediate-ca.srl"), "-CAcreateserial", "-out", str(tmp / "new.crt"),
              "-days", str(days), "-sha256", "-extfile", str(tmp / "new.ext"), "-extensions", "v3_req"])
@@ -770,7 +813,7 @@ def renew_certs(args: argparse.Namespace) -> None:
     print("Reissues every certificate in the secrets pillar that the intermediate CA issued, with a new key, the same "
           "names and a new validity period.\n")
 
-    ensure_dir(work_dir)
+    prepare_work_dir(work_dir)
     # the intermediate CA certificate that init (or you) put into common.sls as the chain
     common_sls = secrets_dir / "common.sls"
     current_cas = [b.pem for b in find_pem_blocks(common_sls.read_text(encoding="utf-8"))
@@ -821,11 +864,11 @@ def renew_certs(args: argparse.Namespace) -> None:
                                           input=cert.pem + "\n", text=True, capture_output=True).returncode == 0
                            for ca in issuing_cas):
                     continue
-                pubkey = public_key_of(cert.pem, is_cert=True)
-                keys = [b for b in blocks if b.kind.endswith("PRIVATE KEY")
-                        and public_key_of(b.pem, is_cert=False) == pubkey]
+                pubkey = cert_public_key(cert.pem)
+                keys = [b for b in blocks if b.kind.endswith("PRIVATE KEY") and key_belongs_to(b.pem, pubkey)]
                 if not keys:
-                    warn(f"{sls}: no private key for {cert_subject(cert.pem)}, skipping it", enabled=color_enabled)
+                    warn(f"{sls}: no unencrypted private key for {cert_subject(cert.pem)}, skipping it",
+                         enabled=color_enabled)
                     continue
                 info(f"Renewing {cert_subject(cert.pem)} in {sls.name}...", enabled=color_enabled)
                 old_issuers.add(cert_issuer(cert.pem))
@@ -1067,14 +1110,13 @@ def parse_installed_keys_sls(content: str) -> List[tuple[str, str, str]]:
     return keys
 
 
-def obtain_public_key(source: str, *, work_dir: Path, key_id: Optional[str] = None, url: Optional[str] = None,
+def obtain_public_key(source: str, *, key_id: Optional[str] = None, url: Optional[str] = None,
                       key_file: Optional[str] = None, gpg_home: Optional[str] = None) -> tuple[str, str]:
     """
     Fetch an existing public key from a keyserver, URL, file or local GnuPG keyring. Returns (fingerprint, armored
     public key). The key is imported into a throwaway GnuPG home first, so the operator's keyring is only read.
     """
-    ensure_dir(work_dir)
-    with tempfile.TemporaryDirectory(prefix="saltshaker-gpg-import-", dir=work_dir) as temp_dir:
+    with temporary_gpg_home() as temp_dir:
         import_home = Path(temp_dir)
         if source == "keyserver" and key_id:
             return fetch_key_from_keyserver(homedir=import_home, key_id=key_id)
@@ -1128,7 +1170,6 @@ def resolve_key_source(source: Optional[str], *, key_id: Optional[str], url: Opt
 def add_gpg_key(args: argparse.Namespace) -> None:
     color_enabled = COLOR_ENABLED
     secrets_dir = Path(args.secrets_dir or DEFAULT_SECRETS_DIR)
-    work_dir = Path(args.work_dir or DEFAULT_WORK_DIR)
     pillar_file = secrets_dir / "gpg-installed-keys.sls"
 
     if which("gpg") is None:
@@ -1162,7 +1203,6 @@ def add_gpg_key(args: argparse.Namespace) -> None:
 
     fingerprint, public_key = obtain_public_key(
         source,
-        work_dir=work_dir,
         key_id=args.key_id,
         url=args.url,
         key_file=args.file,
@@ -1180,8 +1220,20 @@ def add_gpg_key(args: argparse.Namespace) -> None:
     print("- Apply `basics.crypto.gpg` (or a highstate) to import the key into the managed keyring on your servers")
 
 
+def check_certbot() -> None:
+    if which("certbot") is None:
+        raise FileNotFoundError("certbot not found in PATH; install it to fetch the production certificate")
+    if NO_INPUT:
+        raise MissingInputError("Fetching the production certificate can't work with --no-input: you have to create the "
+                                "DNS records that certbot shows")
+
+
+def fetch_live_ssl_sls(work_dir: Path, domains: List[str], email: str) -> str:
+    cert_path, chain_path, key_path = run_certbot(work_dir, domains, email)
+    return build_ssl_sls("wildcard", load_pem(cert_path), load_pem(key_path), load_pem(chain_path), "maincert")
+
+
 def run_certbot(work_dir: Path, domains: List[str], email: str) -> tuple[Path, Path, Path]:
-    ensure_dir(work_dir)
     certbot_dir = work_dir / "certbot"
     config_dir = certbot_dir / "config"
     work_dir_cb = certbot_dir / "work"
@@ -1210,14 +1262,14 @@ def run_certbot(work_dir: Path, domains: List[str], email: str) -> tuple[Path, P
             "--manual",
             "--preferred-challenges",
             "dns",
-            "--manual-public-ip-logging-ok",
             "--agree-tos",
+            "--no-eff-email",
             "--email",
             email,
         ]
     )
 
-    run(cmd)
+    run(cmd, interactive=True)
 
     primary = domains[0]
     live_dir = config_dir / "live" / primary
@@ -1268,8 +1320,8 @@ def update_acme(args: argparse.Namespace) -> None:
     secrets_dir = Path(args.secrets_dir or DEFAULT_SECRETS_DIR)
     work_dir = Path(args.work_dir or DEFAULT_WORK_DIR)
 
-    if which("certbot") is None:
-        raise FileNotFoundError("certbot not found in PATH; install it before running update-acme")
+    check_certbot()
+    prepare_work_dir(work_dir)
 
     banner("SaltShaker Secrets ACME Update", enabled=color_enabled)
     print("Fetch or renew the production wildcard certificate and update live-ssl.sls.\n")
@@ -1283,14 +1335,7 @@ def update_acme(args: argparse.Namespace) -> None:
 
     acme_email = args.acme_email or prompt("ACME email", f"admin@{prod_domains[0]}", option="--acme-email")
     info("Requesting ACME wildcard certificate...", enabled=color_enabled)
-    cert_path, chain_path, key_path = run_certbot(work_dir, prod_domains, acme_email)
-    live_sls = build_ssl_sls(
-        "wildcard",
-        load_pem(cert_path),
-        load_pem(key_path),
-        load_pem(chain_path),
-        "maincert",
-    )
+    live_sls = fetch_live_ssl_sls(work_dir, prod_domains, acme_email)
     # updating is the point of this command, so it always replaces live-ssl.sls (init's placeholder or an older cert)
     write_file(secrets_dir / "live-ssl.sls", live_sls, force=True)
     ok(f"Updated {secrets_dir / 'live-ssl.sls'}", enabled=color_enabled)
@@ -1329,17 +1374,43 @@ def run_capture(cmd: List[str], *, input_text: Optional[str] = None) -> str:
     return output
 
 
-def first_key_fingerprint(*, homedir: Optional[Path], search: Optional[str] = None) -> str:
-    cmd = gpg_base_cmd(homedir=homedir) + ["--with-colons", "--fingerprint"]
-    if search:
-        cmd.extend(["--list-keys", search])
-    else:
-        cmd.append("--list-keys")
-    output = run_capture(cmd)
+def first_key_fingerprint(*, homedir: Optional[Path], search: str) -> str:
+    output = run_capture(gpg_base_cmd(homedir=homedir) + ["--with-colons", "--fingerprint", "--list-keys", search])
     for line in output.splitlines():
         if line.startswith("fpr:"):
             return line.split(":")[9]
     raise RuntimeError("Unable to determine GPG fingerprint")
+
+
+def select_encryption_key(*, homedir: Path) -> str:
+    """The fingerprint of the one key in homedir that can encrypt. Fails if there is none or more than one."""
+    usable, unusable = [], []
+    keys: List[dict[str, Any]] = []
+    for line in run_capture(gpg_base_cmd(homedir=homedir) + ["--with-colons", "--list-keys"]).splitlines():
+        fields = line.split(":")
+        if fields[0] == "pub":
+            # upper case capabilities are those of the whole key that are usable now
+            keys.append({"validity": fields[1], "can_encrypt": "E" in fields[11], "fingerprint": "", "uid": ""})
+        elif fields[0] == "fpr" and keys and not keys[-1]["fingerprint"]:
+            keys[-1]["fingerprint"] = fields[9]
+        elif fields[0] == "uid" and keys and not keys[-1]["uid"]:
+            keys[-1]["uid"] = fields[9]
+    for key in keys:
+        problem = {"e": "expired", "r": "revoked", "i": "invalid"}.get(key["validity"])
+        if problem is None and not key["can_encrypt"]:
+            problem = "no usable encryption key"
+        if problem:
+            unusable.append(f"{key['fingerprint']} {key['uid']} ({problem})")
+        else:
+            usable.append(key)
+    if not usable:
+        raise ValueError(f"No key that can encrypt was found: {'; '.join(unusable) or 'there are no keys'}")
+    if len(usable) > 1:
+        raise ValueError("More than one key matches. Use a fingerprint as the key ID, or a file with only one key: "
+                         + "; ".join(f"{key['fingerprint']} {key['uid']}" for key in usable))
+    for key in unusable:
+        warn(f"Ignoring {key}", enabled=COLOR_ENABLED)
+    return usable[0]["fingerprint"]
 
 
 def export_public_key(*, homedir: Optional[Path], identifier: str) -> str:
@@ -1362,7 +1433,7 @@ def import_public_key(*, homedir: Path, key_data: str) -> tuple[str, str]:
     key_file = homedir / "import.asc"
     key_file.write_text(key_data, encoding="utf-8")
     run(gpg_base_cmd(homedir=homedir) + ["--import", str(key_file)])
-    fingerprint = first_key_fingerprint(homedir=homedir)
+    fingerprint = select_encryption_key(homedir=homedir)
     listing = run_capture(gpg_base_cmd(homedir=homedir) + ["--with-colons", "--list-keys"])
     if sum(line.startswith("pub:") for line in listing.splitlines()) == 1 and "PRIVATE KEY" not in key_data:
         # Keep the key exactly as supplied. gpg --export drops some packets, so re-exporting would change the
@@ -1374,26 +1445,29 @@ def import_public_key(*, homedir: Path, key_data: str) -> tuple[str, str]:
 def fetch_key_from_keyserver(*, homedir: Path, key_id: str) -> tuple[str, str]:
     prepare_gpg_homedir(homedir)
     if "@" in key_id:
+        if NO_INPUT:
+            raise MissingInputError("With --no-input, use a key ID or fingerprint to fetch a key from the keyserver. "
+                                    "Searching by email asks which key to use")
         print()
         info(
             f"Searching keys.openpgp.org for {key_id}. Select the desired key when prompted by GnuPG.",
             enabled=COLOR_ENABLED,
         )
         run(
-            ["gpg", "--homedir", str(homedir), "--keyserver", "hkps://keys.openpgp.org", "--search-keys", key_id]
+            ["gpg", "--homedir", str(homedir), "--keyserver", "hkps://keys.openpgp.org", "--search-keys", key_id],
+            interactive=True,
         )
-        fingerprint = first_key_fingerprint(homedir=homedir)
     else:
         run(
             gpg_base_cmd(homedir=homedir)
             + ["--keyserver", "hkps://keys.openpgp.org", "--recv-keys", key_id]
         )
-        fingerprint = first_key_fingerprint(homedir=homedir, search=key_id)
+    fingerprint = select_encryption_key(homedir=homedir)
     return fingerprint, export_public_key(homedir=homedir, identifier=fingerprint)
 
 
 def download_text(url: str) -> str:
-    with urllib.request.urlopen(url) as response:
+    with urllib.request.urlopen(url, timeout=30) as response:
         return response.read().decode("utf-8")
 
 
@@ -1419,7 +1493,7 @@ def generate_gpg_key(*, homedir: Optional[Path], uid: str, key_type: str, key_le
         + ["--passphrase-fd", "0", "--quick-gen-key", uid, algo, primary_usage, expire],
         input_text=passphrase + "\n",
     )
-    fingerprint = first_key_fingerprint(homedir=homedir, search=uid)
+    fingerprint = first_key_fingerprint(homedir=homedir, search=f"={uid}")
     if key_type.lower() == "ed25519" and usage == "encrypt":
         run(
             gpg_base_cmd(homedir=homedir, loopback=True)
@@ -1485,6 +1559,8 @@ def clean(args: argparse.Namespace) -> None:
     if not work_dir.exists():
         warn(f"Nothing to clean. Working directory does not exist: {work_dir}", enabled=color_enabled)
         return
+    if work_dir.resolve() != DEFAULT_WORK_DIR and not (work_dir / WORK_DIR_MARKER).exists():
+        raise ValueError(f"{work_dir} wasn't created by this tool, so clean doesn't touch it")
 
     if args.all:
         warn(f"Removing {work_dir} including the CA keys. Without the intermediate CA key, renew-certs can't renew "
@@ -1494,6 +1570,8 @@ def clean(args: argparse.Namespace) -> None:
         return
     kept = []
     for path in sorted(work_dir.iterdir()):
+        if path.name == WORK_DIR_MARKER:
+            continue
         if path.name in CA_FILES:
             kept.append(path.name)
         elif path.is_dir():
@@ -1507,6 +1585,15 @@ def clean(args: argparse.Namespace) -> None:
 
 
 def init(args: argparse.Namespace) -> None:
+    work_dir = Path(args.work_dir or DEFAULT_WORK_DIR)
+    prepare_work_dir(work_dir)
+    # Everything is generated in here. It goes away when init fails, and takes the decrypted keys of an existing CA
+    # with it either way.
+    with tempfile.TemporaryDirectory(prefix="init-", dir=work_dir) as staging_dir:
+        init_secrets(args, Path(staging_dir))
+
+
+def init_secrets(args: argparse.Namespace, staging_dir: Path) -> None:
     color_enabled = COLOR_ENABLED
     secrets_dir = Path(args.secrets_dir or DEFAULT_SECRETS_DIR)
     crypto_dir = Path(args.crypto_dir or DEFAULT_CRYPTO_DIR)
@@ -1514,7 +1601,6 @@ def init(args: argparse.Namespace) -> None:
     work_dir = Path(args.work_dir or DEFAULT_WORK_DIR)
     vagrantfile = Path(args.vagrantfile or DEFAULT_VAGRANTFILE)
     preseed_keys_dir = Path(args.preseed_keys_dir or DEFAULT_PRESEED_KEYS_DIR)
-    ensure_dir(work_dir)
     backup_key_fingerprint: Optional[str] = None
     backup_key_reminder_mode: Optional[str] = None
 
@@ -1581,7 +1667,10 @@ def init(args: argparse.Namespace) -> None:
         "issuing certs.\n"
     )
 
-    dev_domain = args.dev_domain or prompt("Development domain (for wildcard)", option="--dev-domain")
+    dev_domain = args.dev_domain or prompt("Development domain (for wildcard, ends in .test)", option="--dev-domain")
+    if not re.fullmatch(r"([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+test", dev_domain):
+        raise ValueError(f"'{dev_domain}' can't be the development domain. It has to end in .test, like example.test, "
+                         "because srv/pillar/top.sls only treats *.test machines as development machines")
     # an explicit empty --prod-domains= means "none", as in the rerun command printed at the end
     prod_domains = sanitize_domains(
         args.prod_domains if args.prod_domains is not None
@@ -1608,13 +1697,13 @@ def init(args: argparse.Namespace) -> None:
     if use_existing_intermediate:
         int_cert = Path(args.intermediate_ca_cert)
         int_key = prepare_existing_intermediate_ca(
-            work_dir, root_cert=Path(args.root_ca_cert), intermediate_cert=int_cert,
+            staging_dir, root_cert=Path(args.root_ca_cert), intermediate_cert=int_cert,
             intermediate_key=Path(args.intermediate_ca_key), passphrase_file=args.intermediate_ca_key_passphrase_file,
             leaf_days=args.leaf_days,
         )
     elif use_existing_root:
         root_key = prepare_existing_root_ca(
-            work_dir, root_cert=Path(args.root_ca_cert), root_key=Path(args.root_ca_key),
+            staging_dir, root_cert=Path(args.root_ca_cert), root_key=Path(args.root_ca_key),
             passphrase_file=args.root_ca_key_passphrase_file,
             intermediate_days=args.intermediate_days or DEFAULT_CA_DAYS,
         )
@@ -1629,8 +1718,9 @@ def init(args: argparse.Namespace) -> None:
     fetch_acme_now = args.fetch_acme
     if fetch_acme_now is None:
         fetch_acme_now = bool(prod_domains) and prompt_yes_no("Fetch production wildcard via ACME now?", default=False)
-    if prod_domains and fetch_acme_now and which("certbot") is None:
-        raise FileNotFoundError("certbot not found in PATH; install it or skip ACME for now")
+    fetch_acme_now = bool(prod_domains) and fetch_acme_now
+    if fetch_acme_now:
+        check_certbot()
 
     signing_key = args.signing_key
     if signing_key is None:
@@ -1765,12 +1855,22 @@ def init(args: argparse.Namespace) -> None:
 
             backup_key_fingerprint, backup_public_key = obtain_public_key(
                 backup_key_source,
-                work_dir=work_dir,
                 key_id=backup_key_id,
                 url=backup_key_url,
                 key_file=backup_key_file,
                 gpg_home=backup_key_gpg_home if backup_key_source == "keyring" else None,
             )
+
+    vagrantfile_content = vagrantfile_with_testing_domain(vagrantfile, dev_domain)
+
+    # complete key pairs that exist are kept, like the ones tracked in the repository for the default domain
+    new_preseed_keys = {}
+    for hostname in vagrant_machine_hostnames(dev_domain):
+        pair = (preseed_keys_dir / f"{hostname}.pem", preseed_keys_dir / f"{hostname}.pub")
+        if args.force or not all(path.exists() for path in pair):
+            new_preseed_keys[hostname] = pair
+        else:
+            info(f"Keeping the existing {pair[0]}", enabled=color_enabled)
 
     # Refuse before generating anything if any output exists, instead of failing halfway through writing them.
     # config.sls and the Vagrantfile are always updated in place.
@@ -1785,8 +1885,7 @@ def init(args: argparse.Namespace) -> None:
             outputs.append(secrets_dir / "live-ssl.sls")
         outputs += [secrets_dir / leaf_sls_name(spec) for spec in build_cert_specs(dev_domain, prod_domains,
                                                                                     internal_domain)]
-        outputs += [preseed_keys_dir / f"{hostname}.{ext}" for hostname in vagrant_machine_hostnames(dev_domain)
-                    for ext in ("pem", "pub")]
+        outputs += [path for pair in new_preseed_keys.values() for path in pair]
         if signing_key:
             outputs.append(secrets_dir / "gpg-package-signing.sls")
         existing = [str(path) for path in outputs if path.exists()]
@@ -1798,7 +1897,7 @@ def init(args: argparse.Namespace) -> None:
     else:
         info("Generating root CA...", enabled=color_enabled)
         root_key, root_cert = generate_root_ca(
-            work_dir,
+            staging_dir,
             subject=f"C = {country}\nST = {state}\nL = {locality}\nO = {org}\nCN = {org} Root CA\nemailAddress = {email}",
             days=args.root_days or DEFAULT_CA_DAYS,
             ec_curve=args.ec_curve,
@@ -1807,7 +1906,7 @@ def init(args: argparse.Namespace) -> None:
         int_subject = f"/C={country}/ST={state}/L={locality}/O={org}/CN={org} Intermediate CA/emailAddress={email}"
         info("Generating intermediate CA...", enabled=color_enabled)
         int_key, int_cert = generate_intermediate_ca(
-            work_dir,
+            staging_dir,
             subject=int_subject,
             days=args.intermediate_days or DEFAULT_CA_DAYS,
             ec_curve=args.ec_curve,
@@ -1815,12 +1914,13 @@ def init(args: argparse.Namespace) -> None:
             root_cert=root_cert,
         )
 
+    generated_ca_files: List[Path] = []
     specs = build_cert_specs(dev_domain, prod_domains, internal_domain)
     leaf_material = {}
     for spec in specs:
         info(f"Generating leaf cert {spec.name}...", enabled=color_enabled)
         key_path, cert_path = generate_leaf_cert(
-            work_dir,
+            staging_dir,
             spec.name,
             subject=f"/C={country}/ST={state}/L={locality}/O={org}/CN={spec.common_name}",
             days=args.leaf_days,
@@ -1831,7 +1931,62 @@ def init(args: argparse.Namespace) -> None:
         )
         leaf_material[spec.name] = (key_path, cert_path, spec)
 
+    if new_preseed_keys:
+        info("Generating Vagrant preseed keys...", enabled=color_enabled)
+        for hostname in new_preseed_keys:
+            generate_vagrant_preseed_keypair(staging_dir, hostname)
+
+    # merge the backup key into gpg-installed-keys.sls like add-gpg-key does, keeping keys added with it
+    installed_keys_file = secrets_dir / "gpg-installed-keys.sls"
+    installed_keys: List[tuple[str, str, str]] = []
+    if installed_keys_file.exists():
+        try:
+            installed_keys = parse_installed_keys_sls(installed_keys_file.read_text(encoding="utf-8"))
+        except RuntimeError as exc:
+            if not args.force:
+                raise RuntimeError(f"{exc} Fix or remove {installed_keys_file}, or use --force to replace it.") from exc
+            warn(f"Replacing {installed_keys_file}, which isn't readable as written by this tool", enabled=color_enabled)
+
+    if signing_key:
+        # A fresh GnuPG home each run: the key only lives on in the pillar, and gpg won't create a second key with
+        # the same UID in a home that already has one (e.g. rerunning with --force).
+        with temporary_gpg_home() as signing_home:
+            _signing_fingerprint, signing_public_key, signing_secret_key = generate_gpg_key(
+                homedir=Path(signing_home),
+                uid=signing_key_uid,
+                key_type=signing_key_type,
+                key_length=signing_key_length or 0,
+                expire=signing_key_expire,
+                passphrase=signing_passphrase,
+                usage="sign",
+            )
+
+    live_sls = None
+    if fetch_acme_now:
+        info("Requesting ACME wildcard certificate...", enabled=color_enabled)
+        live_sls = fetch_live_ssl_sls(work_dir, prod_domains, args.acme_email or email)
+
+    # last, because this may add a key to the operator's own keyring
+    if backup_key and backup_key_source == "generate":
+        backup_key_fingerprint, backup_public_key, backup_secret_key = generate_gpg_key(
+            homedir=Path(backup_key_gpg_home) if backup_key_gpg_home else None,
+            uid=backup_key_uid,
+            key_type=backup_key_type,
+            key_length=backup_key_length or 0,
+            expire=backup_key_expire,
+            passphrase=backup_passphrase,
+            usage="encrypt",
+        )
+        if backup_key_export_secret:
+            write_file(Path(backup_key_export_secret), backup_secret_key, force=args.force, private=True)
+
+    # Everything is generated. From here on, init only writes files.
     info("Writing CA certs...", enabled=color_enabled)
+    # renew-certs needs the CA this run generated. An existing CA's keys stay where the operator keeps them.
+    for name in ([] if use_existing_root else ["root-ca.crt", "root-ca.key"]) + (
+            [] if use_existing_intermediate else ["intermediate-ca.crt", "intermediate-ca.key"]):
+        write_file(work_dir / name, load_pem(staging_dir / name), force=True, private=name.endswith(".key"))
+        generated_ca_files.append(work_dir / name)
     run_id = new_run_id()
     header = run_header(run_id)
     # an existing root CA that already is in the crypto dir (like maurusnet-rootca.crt) is used where it is
@@ -1851,69 +2006,28 @@ def init(args: argparse.Namespace) -> None:
         sls = build_ssl_sls(spec.name.replace("-", "_"), cert, key, certchain, spec.sls_key)
         write_file(secrets_dir / sls_name, header + sls, force=args.force)
 
-    info("Generating Vagrant preseed keys...", enabled=color_enabled)
-    for hostname in vagrant_machine_hostnames(dev_domain):
-        generate_vagrant_preseed_keypair(preseed_keys_dir, hostname, force=args.force)
+    for hostname, (private_key, public_key) in new_preseed_keys.items():
+        write_file(private_key, load_pem(staging_dir / f"{hostname}.pem"), force=args.force, private=True)
+        write_file(public_key, load_pem(staging_dir / f"{hostname}.pub"), force=args.force)
 
     info("Updating Vagrantfile testing domain...", enabled=color_enabled)
-    update_vagrantfile_testing_domain(vagrantfile, dev_domain)
+    write_file(vagrantfile, vagrantfile_content, force=True)
 
-    acme_created = False
-    if prod_domains and fetch_acme_now:
-        update_acme(argparse.Namespace(
-            acme_email=args.acme_email or email,
-            prod_domains=",".join(prod_domains),
-            secrets_dir=str(secrets_dir),
-            work_dir=str(work_dir),
-        ))
-        acme_created = True
+    if live_sls is not None:
+        write_file(secrets_dir / "live-ssl.sls", header + live_sls, force=args.force)
     else:
         write_live_ssl_placeholder(secrets_dir, header=header)
     write_stub(secrets_dir / "smtp-relay.sls", header + build_smtp_relay_sls())
 
     if signing_key:
-        # A fresh GnuPG home each run: the key only lives on in the pillar, and gpg won't create a second key with
-        # the same UID in a home that already has one (e.g. rerunning with --force).
-        with tempfile.TemporaryDirectory(prefix="gnupg-package-signing-", dir=work_dir) as signing_home:
-            _signing_fingerprint, public_key, secret_key = generate_gpg_key(
-                homedir=Path(signing_home),
-                uid=signing_key_uid,
-                key_type=signing_key_type,
-                key_length=signing_key_length or 0,
-                expire=signing_key_expire,
-                passphrase=signing_passphrase,
-                usage="sign",
-            )
-        gpg_sls = build_gpg_sls(public_key.strip() + "\n" + secret_key.strip() + "\n")
+        gpg_sls = build_gpg_sls(signing_public_key.strip() + "\n" + signing_secret_key.strip() + "\n")
         write_file(secrets_dir / "gpg-package-signing.sls", header + gpg_sls, force=args.force)
     else:
         # top.sls loads it on dev and build servers
         write_stub(secrets_dir / "gpg-package-signing.sls", header + build_signing_key_stub_sls())
 
-    # merge the backup key into gpg-installed-keys.sls like add-gpg-key does, keeping keys added with it
-    installed_keys_file = secrets_dir / "gpg-installed-keys.sls"
-    installed_keys: List[tuple[str, str, str]] = []
-    if installed_keys_file.exists():
-        try:
-            installed_keys = parse_installed_keys_sls(installed_keys_file.read_text(encoding="utf-8"))
-        except RuntimeError as exc:
-            if not args.force:
-                raise RuntimeError(f"{exc} Fix or remove {installed_keys_file}, or use --force to replace it.") from exc
-            warn(f"Replacing {installed_keys_file}, which isn't readable as written by this tool", enabled=color_enabled)
     if backup_key:
         installed_keys = [key for key in installed_keys if key[0] != "saltshaker-backup-admin"]
-        if backup_key_source == "generate":
-            backup_key_fingerprint, backup_public_key, backup_secret_key = generate_gpg_key(
-                homedir=Path(backup_key_gpg_home) if backup_key_gpg_home else None,
-                uid=backup_key_uid,
-                key_type=backup_key_type,
-                key_length=backup_key_length or 0,
-                expire=backup_key_expire,
-                passphrase=backup_passphrase,
-                usage="encrypt",
-            )
-            if backup_key_export_secret:
-                write_file(Path(backup_key_export_secret), backup_secret_key, force=args.force)
         installed_keys.append(("saltshaker-backup-admin", backup_public_key, backup_key_fingerprint))
 
     installed_keys_sls = build_installed_keys_sls(installed_keys)
@@ -1933,12 +2047,12 @@ def init(args: argparse.Namespace) -> None:
     print(f"- `vagrant/Vagrantfile` has been updated for {dev_domain} and is ready for use")
     if prod_domains:
         print(f"- Verify external_tld in `srv/pillar/hetzner/wellknown.sls` (env/hcloud) matches {prod_domains[0]}")
-        if acme_created:
+        if live_sls is not None:
             print("- Use `python3 tools/saltshaker_secrets.py update-acme ...` later to renew the production wildcard certificate")
         else:
             print("- Run `python3 tools/saltshaker_secrets.py update-acme ...` to create or renew `shared/secrets/live-ssl.sls`")
     print("- Review SSH public keys in `srv/pillar/shared/ssh.sls` and update as needed")
-    ca_keys = [path for path in (work_dir / "root-ca.key", work_dir / "intermediate-ca.key") if path.exists()]
+    ca_keys = [path for path in generated_ca_files if path.suffix == ".key"]
     if ca_keys:
         print(f"- Keep {' and '.join(str(path) for path in ca_keys)} safe (outside the repository). "
               "`saltshaker_secrets.py renew-certs` needs the intermediate CA key to renew the certificates.")
@@ -1951,7 +2065,6 @@ def init(args: argparse.Namespace) -> None:
         "python3",
         "tools/saltshaker_secrets.py",
         "init",
-        "--no-input",
         f"--dev-domain={dev_domain}",
         f"--prod-domains={','.join(prod_domains)}",
         f"--internal-domain={internal_domain}",
@@ -2010,7 +2123,9 @@ def init(args: argparse.Namespace) -> None:
                 rerun.append("--no-backup-key-export-secret")
     if args.force:
         rerun.append("--force")
-    print("\nRepeat without prompts:")
+    if not fetch_acme_now:
+        rerun.append("--no-input")
+    print("\nRepeat with the same answers:")
     print("  " + " ".join(shlex.quote(part) for part in rerun))
     for env_var, option in passphrase_envs:
         print(f"  (set {env_var} or add {option})")
@@ -2181,16 +2296,7 @@ def main() -> int:
         err("Input ended while waiting for an answer. Pass the missing options, and use --no-input to have "
             "missing values reported instead of prompted for.", enabled=sys.stdout.isatty())
         return 2
-    except FileExistsError as exc:
-        err(str(exc), enabled=sys.stdout.isatty())
-        return 2
-    except FileNotFoundError as exc:
-        err(str(exc), enabled=sys.stdout.isatty())
-        return 2
-    except RuntimeError as exc:
-        err(str(exc), enabled=sys.stdout.isatty())
-        return 2
-    except ValueError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         err(str(exc), enabled=sys.stdout.isatty())
         return 2
     except subprocess.CalledProcessError as exc:
