@@ -11,7 +11,15 @@ base:
         - shared.network
         - shared.vault
 
-    'saltmaster*.maurusnet.test':
+    # GPG public keys for the shared managed keyring (e.g. the key that encrypts Vault keys and backups). This file
+    # is created by `tools/saltshaker_secrets.py init` or `add-gpg-key` and is optional. The pcre target matches
+    # every minion like '*' does, but has to be a separate target so ignore_missing doesn't apply to the list above.
+    '.*':
+        - match: pcre
+        - ignore_missing: True
+        - shared.secrets.gpg-installed-keys
+
+    'saltmaster*.test':
         - shared.secrets.vault-ssl
 
     'db.maurusnet.internal':
