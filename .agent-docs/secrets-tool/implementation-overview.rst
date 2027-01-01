@@ -64,12 +64,14 @@ CLI Shape
   ``init`` checks the keys, the chain and the CA flags first. A root CA already in the crypto dir (like ``maurusnet-rootca.crt``)
   is used in place, and ``config.sls`` lists it in ``install_generated_ca_certs`` only if ``shared/ssl.sls`` doesn't
   install it already.
+- ``--key-type`` of ``init`` defaults to ``secp384r1``, because NIST deprecated P-256 in December 2026. OpenSMTPD 7.6
+  doesn't start with ed25519 or ML-DSA keys.
 - Validity: generated root and intermediate CAs 3650 days (``--root-days``, ``--intermediate-days``), service and dev
   wildcard certificates 825 days (``--leaf-days``).
 - Without ``--force``, ``init`` refuses before generating anything if any of its output files exists. Complete Vagrant
   preseed key pairs, like the tracked ones for the default domain, are kept instead.
 - ``renew-certs`` reissues every certificate in the secrets pillar that the intermediate CA (or the one currently
-  in ``common.sls``) issued, valid or expired: a new key of the same type, the old subject and subjectAltName, and
+  in ``common.sls``) issued, valid or expired: a new key (of the same type unless ``--key-type`` is given), the old subject and subjectAltName, and
   ``--leaf-days`` validity. It only replaces PEM blocks, so hand-written pillar files keep their structure. The
   intermediate CA defaults to the certificate in ``common.sls`` and ``intermediate-ca.key`` in the work dir, and must
   chain to the root CA ``config.sls`` installs (or ``--root-ca-cert``). A new intermediate CA

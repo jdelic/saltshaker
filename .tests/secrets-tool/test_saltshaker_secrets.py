@@ -165,6 +165,20 @@ class InitTest(ToolTest):
                           ".saltshaker-secrets-workdir"}, {p.name for p in self.work.iterdir()})
         self.assertEqual(0o600, file_mode(self.work / "intermediate-ca.key"))
 
+    def key_type(self, cert):
+        return re.search(r"Public Key Algorithm: (.*)\n\s*Public-Key: \((\d+) bit", sh("openssl", "x509", "-noout", "-text",
+                                                                                     input=cert)).groups()
+
+    def test_key_types(self):
+        self.init()
+        for cert in (self.leaf("smtp.sls"), self.work / "intermediate-ca.crt", self.work / "root-ca.crt"):
+            self.assertEqual(("id-ecPublicKey", "384"), self.key_type(cert.read_text()))
+        self.init("--force", "--key-type=prime256v1")
+        self.assertIn("deprecated", self.tool("renew-certs", "--no-input"))
+        self.assertEqual(("id-ecPublicKey", "256"), self.key_type(self.leaf("smtp.sls").read_text()))
+        self.assertNotIn("deprecated", self.tool("renew-certs", "--no-input", "--key-type=rsa:3072"))
+        self.assertEqual(("rsaEncryption", "3072"), self.key_type(self.leaf("smtp.sls").read_text()))
+
     def test_failure_writes_nothing(self):
         before = self.snapshot()
         cases = {

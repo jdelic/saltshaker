@@ -28,7 +28,10 @@ DEFAULT_CONFIG_PILLAR = ROOT / "srv" / "pillar" / "config.sls"
 DEFAULT_WORK_DIR = ROOT / ".saltshaker-secrets"
 DEFAULT_VAGRANTFILE = ROOT / "vagrant" / "Vagrantfile"
 DEFAULT_PRESEED_KEYS_DIR = ROOT / "vagrant" / "preseed-keys"
-DEFAULT_EC_CURVE = "prime256v1"
+# NIST deprecated smaller curves like P-256 in December 2026. The other alternatives: OpenSMTPD doesn't start with an
+# ed25519 or ML-DSA key
+DEFAULT_KEY_TYPE = "secp384r1"
+DEPRECATED_KEY_TYPES = ("prime256v1", "ed25519")
 DEFAULT_GPG_KEY_TYPE = "ed25519"
 
 RESET = "\033[0m"
@@ -439,14 +442,14 @@ def write_openssl_conf(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def generate_openssl_private_key(key_path: Path, curve_or_algorithm: str) -> None:
-    """curve_or_algorithm is "ed25519", "rsa:<bits>" or an EC curve name."""
-    curve_or_algorithm = curve_or_algorithm.lower()
-    if curve_or_algorithm.startswith("rsa:"):
+def generate_openssl_private_key(key_path: Path, key_type: str) -> None:
+    """key_type is "ed25519", "rsa:<bits>" or an EC curve name."""
+    key_type = key_type.lower()
+    if key_type.startswith("rsa:"):
         run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
-             f"rsa_keygen_bits:{curve_or_algorithm.removeprefix('rsa:')}", "-out", str(key_path)])
+             f"rsa_keygen_bits:{key_type.removeprefix('rsa:')}", "-out", str(key_path)])
         return
-    if curve_or_algorithm == "ed25519":
+    if key_type == "ed25519":
         run(
             [
                 "openssl",
@@ -465,7 +468,7 @@ def generate_openssl_private_key(key_path: Path, curve_or_algorithm: str) -> Non
             "-algorithm",
             "EC",
             "-pkeyopt",
-            f"ec_paramgen_curve:{curve_or_algorithm}",
+            f"ec_paramgen_curve:{key_type}",
             "-out",
             str(key_path),
         ]
@@ -505,12 +508,12 @@ def vagrantfile_with_testing_domain(vagrantfile: Path, dev_domain: str) -> str:
     return updated
 
 
-def generate_root_ca(work_dir: Path, subject: str, days: int, ec_curve: str) -> tuple[Path, Path]:
+def generate_root_ca(work_dir: Path, subject: str, days: int, key_type: str) -> tuple[Path, Path]:
     key_path = work_dir / "root-ca.key"
     cert_path = work_dir / "root-ca.crt"
     conf_path = work_dir / "root-ca.cnf"
     write_openssl_conf(conf_path, build_ca_openssl_conf(subject))
-    generate_openssl_private_key(key_path, ec_curve)
+    generate_openssl_private_key(key_path, key_type)
     run(
         [
             "openssl",
@@ -520,7 +523,7 @@ def generate_root_ca(work_dir: Path, subject: str, days: int, ec_curve: str) -> 
             "-nodes",
             "-key",
             str(key_path),
-            "-sha256",
+            "-sha384",
             "-days",
             str(days),
             "-out",
@@ -534,13 +537,13 @@ def generate_root_ca(work_dir: Path, subject: str, days: int, ec_curve: str) -> 
     return key_path, cert_path
 
 
-def generate_intermediate_ca(work_dir: Path, subject: str, days: int, ec_curve: str, root_key: Path,
+def generate_intermediate_ca(work_dir: Path, subject: str, days: int, key_type: str, root_key: Path,
                              root_cert: Path) -> tuple[Path, Path]:
     key_path = work_dir / "intermediate-ca.key"
     csr_path = work_dir / "intermediate-ca.csr"
     cert_path = work_dir / "intermediate-ca.crt"
     ext_path = work_dir / "intermediate-ca.ext"
-    generate_openssl_private_key(key_path, ec_curve)
+    generate_openssl_private_key(key_path, key_type)
     run(
         [
             "openssl",
@@ -573,7 +576,7 @@ def generate_intermediate_ca(work_dir: Path, subject: str, days: int, ec_curve: 
             str(cert_path),
             "-days",
             str(days),
-            "-sha256",
+            "-sha384",
             "-extfile",
             str(ext_path),
             "-extensions",
@@ -583,13 +586,13 @@ def generate_intermediate_ca(work_dir: Path, subject: str, days: int, ec_curve: 
     return key_path, cert_path
 
 
-def generate_leaf_cert(work_dir: Path, name: str, subject: str, days: int, ec_curve: str, ca_key: Path, ca_cert: Path,
+def generate_leaf_cert(work_dir: Path, name: str, subject: str, days: int, key_type: str, ca_key: Path, ca_cert: Path,
                        san: Iterable[str]) -> tuple[Path, Path]:
     key_path = work_dir / f"{name}.key"
     csr_path = work_dir / f"{name}.csr"
     cert_path = work_dir / f"{name}.crt"
     ext_path = work_dir / f"{name}.ext"
-    generate_openssl_private_key(key_path, ec_curve)
+    generate_openssl_private_key(key_path, key_type)
     run(
         [
             "openssl",
@@ -622,7 +625,7 @@ def generate_leaf_cert(work_dir: Path, name: str, subject: str, days: int, ec_cu
             str(cert_path),
             "-days",
             str(days),
-            "-sha256",
+            "-sha384",
             "-extfile",
             str(ext_path),
             "-extensions",
@@ -776,19 +779,19 @@ def key_spec_of(key_pem: str) -> str:
     raise ValueError("Unsupported key type")
 
 
-def reissue_leaf_cert(work_dir: Path, old_cert: str, old_key: str, *, ca_cert: Path, ca_key: Path,
+def reissue_leaf_cert(work_dir: Path, old_cert: str, key_type: str, *, ca_cert: Path, ca_key: Path,
                       days: int) -> tuple[str, str]:
-    """A new key of the same type and a certificate with the old one's subject and subjectAltName."""
+    """A new key and a certificate with the old one's subject and subjectAltName."""
     with tempfile.TemporaryDirectory(prefix="renew-", dir=work_dir) as tmp_dir:
         tmp = Path(tmp_dir)
         (tmp / "old.crt").write_text(old_cert + "\n", encoding="utf-8")
-        generate_openssl_private_key(tmp / "new.key", key_spec_of(old_key))
+        generate_openssl_private_key(tmp / "new.key", key_type)
         run(["openssl", "x509", "-x509toreq", "-in", str(tmp / "old.crt"), "-key", str(tmp / "new.key"),
              "-out", str(tmp / "new.csr")])
         write_openssl_conf(tmp / "new.ext", build_leaf_ext_raw(san_config_value(old_cert)))
         run(["openssl", "x509", "-req", "-in", str(tmp / "new.csr"), "-CA", str(ca_cert), "-CAkey", str(ca_key),
              "-CAserial", str(work_dir / "intermediate-ca.srl"), "-CAcreateserial", "-out", str(tmp / "new.crt"),
-             "-days", str(days), "-sha256", "-extfile", str(tmp / "new.ext"), "-extensions", "v3_req"])
+             "-days", str(days), "-sha384", "-extfile", str(tmp / "new.ext"), "-extensions", "v3_req"])
         return load_pem(tmp / "new.crt").strip(), load_pem(tmp / "new.key").strip()
 
 
@@ -872,7 +875,11 @@ def renew_certs(args: argparse.Namespace) -> None:
                     continue
                 info(f"Renewing {cert_subject(cert.pem)} in {sls.name}...", enabled=color_enabled)
                 old_issuers.add(cert_issuer(cert.pem))
-                new_cert, new_key = reissue_leaf_cert(work_dir, cert.pem, keys[0].pem, ca_cert=int_cert, ca_key=ca_key,
+                key_type = args.key_type or key_spec_of(keys[0].pem)
+                if key_type in DEPRECATED_KEY_TYPES:
+                    warn(f"Its key type {key_type} is deprecated. Use --key-type {DEFAULT_KEY_TYPE} to change it",
+                         enabled=color_enabled)
+                new_cert, new_key = reissue_leaf_cert(work_dir, cert.pem, key_type, ca_cert=int_cert, ca_key=ca_key,
                                                       days=args.leaf_days)
                 replacements[cert.start] = new_cert
                 for key in keys:
@@ -1900,7 +1907,7 @@ def init_secrets(args: argparse.Namespace, staging_dir: Path) -> None:
             staging_dir,
             subject=f"C = {country}\nST = {state}\nL = {locality}\nO = {org}\nCN = {org} Root CA\nemailAddress = {email}",
             days=args.root_days or DEFAULT_CA_DAYS,
-            ec_curve=args.ec_curve,
+            key_type=args.key_type,
         )
     if not use_existing_intermediate:
         int_subject = f"/C={country}/ST={state}/L={locality}/O={org}/CN={org} Intermediate CA/emailAddress={email}"
@@ -1909,7 +1916,7 @@ def init_secrets(args: argparse.Namespace, staging_dir: Path) -> None:
             staging_dir,
             subject=int_subject,
             days=args.intermediate_days or DEFAULT_CA_DAYS,
-            ec_curve=args.ec_curve,
+            key_type=args.key_type,
             root_key=root_key,
             root_cert=root_cert,
         )
@@ -1924,7 +1931,7 @@ def init_secrets(args: argparse.Namespace, staging_dir: Path) -> None:
             spec.name,
             subject=f"/C={country}/ST={state}/L={locality}/O={org}/CN={spec.common_name}",
             days=args.leaf_days,
-            ec_curve=args.ec_curve,
+            key_type=args.key_type,
             ca_key=int_key,
             ca_cert=int_cert,
             san=spec.san,
@@ -2073,7 +2080,7 @@ def init_secrets(args: argparse.Namespace, staging_dir: Path) -> None:
         f"--state={state}",
         f"--locality={locality}",
         f"--email={email}",
-        f"--ec-curve={args.ec_curve}",
+        f"--key-type={args.key_type}",
     ]
     append_option(rerun, "--secrets-dir", args.secrets_dir)
     append_option(rerun, "--crypto-dir", args.crypto_dir)
@@ -2170,10 +2177,9 @@ def build_parser() -> argparse.ArgumentParser:
                              help=f"Validity of a generated intermediate CA (Default: {DEFAULT_CA_DAYS})")
     init_parser.add_argument("--leaf-days", type=int, default=825,
                              help="Validity of the service and dev wildcard certificates (Default: %(default)s)")
-    init_parser.add_argument("--ec-curve", default=DEFAULT_EC_CURVE,
-                             help="Key type for the generated CAs and certificates: an EC curve name or ed25519. "
-                                  "Don't use ed25519: OpenSMTPD doesn't start with an ed25519 key and browsers "
-                                  "don't accept ed25519 certificates. (Default: %(default)s)")
+    init_parser.add_argument("--key-type", "--ec-curve", default=DEFAULT_KEY_TYPE,
+                             help="Key type of the generated CAs and certificates: an EC curve name or rsa:<bits>. "
+                                  "(Default: %(default)s)")
     init_parser.add_argument("--fetch-acme", action=argparse.BooleanOptionalAction, default=None)
     init_parser.add_argument("--acme-email")
 
@@ -2259,7 +2265,7 @@ def build_parser() -> argparse.ArgumentParser:
         parents=[common, secrets],
         help="Renew the certificates the intermediate CA issued (new keys, same names)",
         description="Reissue every certificate in the secrets pillar that the intermediate CA issued, whether it's "
-                    "still valid or not: a new key of the same type, the old certificate's subject and "
+                    "still valid or not: a new key, the old certificate's subject and "
                     "subjectAltName, and a new validity period. Other content of the pillar files is kept. A new "
                     "intermediate CA certificate also replaces the old one in common.sls and inline chains.",
     )
@@ -2274,6 +2280,8 @@ def build_parser() -> argparse.ArgumentParser:
     renew_parser.add_argument("--crypto-dir")
     renew_parser.add_argument("--config-pillar")
     renew_parser.add_argument("--leaf-days", type=int, default=825, help="Validity (Default: %(default)s)")
+    renew_parser.add_argument("--key-type", help="Key type of the new certificates: an EC curve name or rsa:<bits> "
+                                                 "(Default: the type of the old key)")
     renew_parser.set_defaults(func=renew_certs)
 
     clean_parser = sub.add_parser("clean", parents=[common], help="Remove generated working artifacts")
