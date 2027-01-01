@@ -146,23 +146,34 @@ data-cluster-config-sslkey:
         - require:
               - file: data-cluster-config-base
 
-data-cluster-config-sslciphers:
+# TLS 1.3 only: TLS 1.2 has no post-quantum key exchange, and ssl_ciphers only applies to TLS 1.2
+data-cluster-config-sslminprotocol:
     file.replace:
         - name: /etc/postgresql/{{postgres_version}}/main/postgresql.conf
-        - pattern: "^#ssl_ciphers\\s+=\\s+'HIGH:MEDIUM:\\+3DES:!aNULL'[^\n]*$"
-        - repl: >
-            ssl_ciphers = 'ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:
-            ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:
-            DHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-AES128-SHA256:ECDHE-RSA-AES128-SHA256:
-            ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES128-SHA:ECDHE-ECDSA-AES256-SHA384:
-            ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:DHE-RSA-AES128-SHA256:DHE-RSA-AES128-SHA:DHE-RSA-AES256-SHA256:
-            DHE-RSA-AES256-SHA:ECDHE-ECDSA-DES-CBC3-SHA:ECDHE-RSA-DES-CBC3-SHA:EDH-RSA-DES-CBC3-SHA:AES128-GCM-SHA256:
-            AES256-GCM-SHA384:AES128-SHA256:AES256-SHA256:AES128-SHA:AES256-SHA:DES-CBC3-SHA:!DSS'
+        - pattern: "^#?ssl_min_protocol_version\\s*=[^\n]*$"
+        - repl: ssl_min_protocol_version = 'TLSv1.3'
+        - append_if_not_found: True
         - backup: False
         - require_in:
             - file: postgresql-hba-config
         - require:
               - file: data-cluster-config-base
+
+{% if postgres_version|int >= 18 %}
+# Prefer hybrid post-quantum key exchange (needs OpenSSL 3.5+). "/" separates preference tiers, see
+# haproxy/haproxy-external.jinja.cfg for details. ssl_groups was added in PostgreSQL 18.
+data-cluster-config-sslgroups:
+    file.replace:
+        - name: /etc/postgresql/{{postgres_version}}/main/postgresql.conf
+        - pattern: "^#?ssl_groups\\s*=[^\n]*$"
+        - repl: ssl_groups = 'X25519MLKEM768:SecP384r1MLKEM1024/secp384r1/X25519'
+        - append_if_not_found: True
+        - backup: False
+        - require_in:
+            - file: postgresql-hba-config
+        - require:
+              - file: data-cluster-config-base
+{% endif %}
 {% endif %}
 
 {% if pillar.get("ssl", {}).get("environment-rootca-cert", None) %}
@@ -204,7 +215,10 @@ data-cluster-service:
         {% endfor %}
             - file: data-cluster-config-sslcert
             - file: data-cluster-config-sslkey
-            - file: data-cluster-config-sslciphers
+            - file: data-cluster-config-sslminprotocol
+        {% if postgres_version|int >= 18 %}
+            - file: data-cluster-config-sslgroups
+        {% endif %}
     {% endif %}
         - require_in:
             - cmd: postgresql-sync
